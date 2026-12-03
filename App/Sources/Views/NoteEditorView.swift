@@ -44,6 +44,16 @@ struct NoteEditorView: View {
     /// offsets. The format bar reads `formattingBarSelection` (a bridged
     /// String.Index binding) so it doesn't need to know the editor is UIKit.
     @State private var selectionUTF16: Range<Int>?
+    /// The focus TOKEN the editor watches: bump it and the editor claims
+    /// the keyboard (with the caret at the end of the note). It is a token
+    /// and not a Bool because the old Bool relay force-resigned on every
+    /// re-render, which broke typing and destroyed selections.
+    @State private var focusRequest = 0
+    /// The nav-bar title field's focus. The editor asks for the keyboard
+    /// when the user taps "Edit" — the title yields it, so the two fields
+    /// never fight over the first responder (the symptom: a tap into the
+    /// note did nothing because the title kept the keyboard).
+    @FocusState private var titleFocused: Bool
     /// Slash-command menu state: the trigger (the `/` plus typed filter)
     /// detected at the caret, and the fuzzy-filtered command list. Nil when
     /// no menu is open.
@@ -249,6 +259,20 @@ struct NoteEditorView: View {
         return min(offset, rawText.utf16.count - 1)
     }
 
+    /// The speech-text offset for a SELECTION's start.
+    ///
+    /// Unlike the caret, a selection that begins at offset 0 is a real
+    /// choice ("read from this word"), so it is not treated as "nothing to
+    /// skip" — the ⋯ menu's "Play from caret" stays greyed at the top of
+    /// the note, but the selection menu must not punish the reader for
+    /// selecting the first line.
+    private func playFromSelectionOffset(at offset: Int) -> Int? {
+        let rawText = SpeechText.forText(draft)
+        let length = rawText.utf16.count
+        guard length > 0 else { return nil }
+        return min(max(0, offset), length - 1)
+    }
+
     /// Why the ⋯ menu's "Play from caret" cannot run right now (nil = it
     /// can). The entry itself is ALWAYS in the menu: it used to appear only
     /// after the user had tapped into the text AND the caret sat past the
@@ -273,6 +297,51 @@ struct NoteEditorView: View {
     }
 
     private var draftWordCount: Int { cachedWordCount }
+
+    /// Put the keyboard in the editor, with the caret at the end of the
+    /// note. This is what makes "I want to type" ONE tap: the "Edit"
+    /// button switches to the editor AND hands it the keyboard, so the
+    /// user does not have to find the text and tap it again.
+    private func focusEditor() {
+        // The title field gives up the keyboard first — two fields
+        // fighting over the first responder is what made the first tap
+        // into the note do nothing.
+        titleFocused = false
+        focusRequest &+= 1
+    }
+
+    /// The reading view's "Edit" button — flat paper on E-Ink, a soft
+    /// capsule elsewhere. It replaced a bare pencil glyph at 40 % opacity
+    /// that nobody could find.
+    private var editButtonLabel: some View {
+        let label = Label("Edit", systemImage: "pencil")
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background {
+                if isEInk {
+                    // Flat paper with an ink hairline — the button keeps its
+                    // capsule shape, the E-Ink rules keep their flatness.
+                    Capsule()
+                        .fill(EInk.paper)
+                        .overlay(Capsule().strokeBorder(EInk.ink, lineWidth: EInk.hairline))
+                } else {
+                    Capsule().fill(.regularMaterial)
+                }
+            }
+            .overlay {
+                if !isEInk {
+                    Capsule().strokeBorder(Color.primary.opacity(0.08))
+                }
+            }
+        return Group {
+            if isEInk {
+                label
+            } else {
+                label.shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+            }
+        }
+    }
 
     /// "412 words · ~3 min listen" — live stats for the keyboard bar.
     private var draftStats: String {
@@ -503,6 +572,7 @@ struct NoteEditorView: View {
                         .font(.headline)
                         .multilineTextAlignment(.center)
                         .submitLabel(.done)
+                        .focused($titleFocused)
                         .onChange(of: titleDraft) { _ in scheduleDraftSync() }
                 }
                 editorToolbar
@@ -813,21 +883,25 @@ struct NoteEditorView: View {
                         immersiveBarsHidden.toggle()
                     }
                 )
-            // Reading-mode indicator with pencil affordance at the corner so
-            // the editor hint is discoverable without a double-tap mystery.
-            Image(systemName: "pencil.circle.fill")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-                .symbolRenderingMode(.hierarchical)
-                .opacity(0.4)
-                .padding(10)
-                .onTapGesture {
-                    Haptics.tap()
-                    showPreview = false
-                    immersiveBarsHidden = false
-                }
-                .accessibilityLabel("Switch to edit")
-                .accessibilityHint("Tap to switch to edit mode")
+            // The way INTO the editor. It used to be a bare pencil glyph at
+            // 40% opacity in the corner: in the reading view a tap does
+            // nothing but toggle the chrome, so a user who wanted to type
+            // tapped the note again and again ("to start typing something
+            // one may need to click a number of times"). The button now
+            // says what it does, and it hands the keyboard to the editor —
+            // one tap from reading to typing.
+            Button {
+                Haptics.tap()
+                showPreview = false
+                immersiveBarsHidden = false
+                focusEditor()
+            } label: {
+                editButtonLabel
+            }
+            .buttonStyle(.plain)
+            .padding(10)
+            .accessibilityLabel("Edit note")
+            .accessibilityHint("Switch to edit mode and start typing")
         }
         .environmentObject(theme)
         .environment(\.noteId, noteId)
@@ -852,16 +926,23 @@ struct NoteEditorView: View {
                     selection: $selectionUTF16,
                     onCaretMoved: { updateSlashMenu() },
                     textScale: theme.previewTextScale,
+                    // The focus token: "Edit" bumps it, the editor takes
+                    // the keyboard. The title field yields the moment the
+                    // editor has it.
+                    focusRequest: focusRequest,
+                    onFocusChanged: { focused in
+                        if focused { titleFocused = false }
+                    },
                     // "Play from selection" rides the built-in long-press
                     // menu (the same logic as the ⋯ menu's "Play from
                     // caret"). The offset handed over is the MENU'S OWN
                     // range — the loupe can move the selection after the
                     // editor last reported one.
                     canPlayFromSelection: { offset in
-                        player.state == .idle && playFromCaretOffset(at: offset) != nil
+                        player.state == .idle && playFromSelectionOffset(at: offset) != nil
                     },
                     onPlayFromSelection: { offset in
-                        guard let caret = playFromCaretOffset(at: offset), player.state == .idle else { return }
+                        guard let caret = playFromSelectionOffset(at: offset), player.state == .idle else { return }
                         Haptics.tap()
                         updateSpeechCaches()
                         player.playFrom(
@@ -1015,7 +1096,13 @@ struct NoteEditorView: View {
                     Button {
                         Haptics.tap()
                         showPreview.toggle()
-                        if !showPreview { saveDraft() }
+                        if !showPreview {
+                            saveDraft()
+                            // Switching INTO the editor is a request to
+                            // write — hand over the keyboard so the user
+                            // can type right away.
+                            focusEditor()
+                        }
                     } label: {
                         Label(
                             showPreview ? "Edit note" : "Preview markdown",

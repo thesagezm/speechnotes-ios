@@ -94,7 +94,15 @@ struct MarkdownProseTextView: UIViewRepresentable {
             context.coordinator.lastBlocks = blocks
             context.coordinator.lastStyle = style
             context.coordinator.lastAccent = accent
+            // A new attributed string drops the selection — the reader's
+            // highlighted passage vanished on a theme change, which reads as
+            // "the selection is broken". The range is kept and restored.
+            let kept = uiView.selectedRange
             uiView.attributedText = document.attributed
+            let length = document.attributed.length
+            let lower = min(kept.location, length)
+            let upper = min(lower + kept.length, length)
+            uiView.selectedRange = NSRange(location: lower, length: upper - lower)
         }
     }
 
@@ -138,19 +146,27 @@ struct MarkdownProseTextView: UIViewRepresentable {
         /// "Read from here" rides the SAME native edit menu as Copy — the
         /// item is APPENDED to the system's suggested actions, never
         /// replacing them.
+        ///
+        /// The item is ALWAYS there when the surface offers it, greyed out
+        /// when the selection cannot be mapped onto the speech text. It used
+        /// to VANISH in that case, and a menu item that appears and
+        /// disappears reads as "the selection is broken" — the same lesson
+        /// the editor's selection menu learned.
         func textView(
             _ textView: UITextView,
             editMenuForTextIn range: NSRange,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard let onRead = parent.onReadFromHere,
-                  let offset = speechOffset(forUTF16: range.location) else {
+            guard let onRead = parent.onReadFromHere else {
                 return UIMenu(title: "", children: suggestedActions)
             }
+            let offset = speechOffset(forUTF16: range.location)
             let action = UIAction(
                 title: String(localized: "Read from here"),
-                image: UIImage(systemName: "play.circle")
+                image: UIImage(systemName: "play.circle"),
+                attributes: offset == nil ? [.disabled] : []
             ) { _ in
+                guard let offset else { return }
                 onRead(offset)
             }
             return UIMenu(title: "", children: suggestedActions + [action])
