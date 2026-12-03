@@ -263,6 +263,13 @@ struct BookReaderView: View {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
                     Haptics.tap()
+                    // The sheet opens FOLDED: every group that is not on
+                    // the path to the chapter the reader is in starts
+                    // closed, and that path starts open. A textbook's
+                    // contents is thousands of rows — opening it fully
+                    // expanded is the "flat wall of sections" the Linux
+                    // reader fixed.
+                    collapsedTocRows = defaultCollapsedTocRows()
                     showingTOC = true
                 } label: {
                     Label("Contents", systemImage: "sidebar.leading")
@@ -645,43 +652,19 @@ struct BookReaderView: View {
             // Keyed by index, not href: real books point several TOC rows at
             // the same spine file (pg1342's first two entries do). Round 6:
             // rows with depth become a DROP-DOWN TREE — entries with children
-            // fold their subtree behind a chevron (all expanded initially;
-            // books whose toc predates depth render flat as before).
+            // fold their subtree behind a chevron.
+            //
+            // The tree is the LINUX reader's tree: a row owns every
+            // following row that sits deeper than it, until a row at its own
+            // level or shallower closes its subtree. A depth JUMP (0
+            // straight to 2) still nests — under the nearest shallower row —
+            // so no group is ever orphaned and every group is foldable.
             List(visibleTocRows) { row in
                 HStack(spacing: 6) {
                     Button {
                         Haptics.tap()
                         showingTOC = false
-                        // Spine index first: the import already resolved it
-                        // against the book's own spine, and it always lands.
-                        // `display(href)` silently does nothing when the TOC
-                        // href and the spine href differ in a directory
-                        // prefix, percent-encoding or case — which is why
-                        // "the TOC is there but tapping a chapter does
-                        // nothing" was true for plenty of books.
-                        if let spineIndex = tocJumpTarget(for: row.entry) {
-                            if showsReadAlong {
-                                // Reader-mode Contents jump: the read-along
-                                // surface renders the SPEECH, so the tap must
-                                // move what is SOUNDING, not just the hidden
-                                // webview. jumpToSpineIndex keeps the webview
-                                // (and the persisted position) in agreement
-                                // for when read-along ends; jumpToChapter
-                                // starts the chosen chapter from its top and
-                                // the read-along text follows it.
-                                jumpToSpineIndex(spineIndex)
-                                Task {
-                                    await BookPlaybackController.shared.jumpToChapter(
-                                        book: book,
-                                        chapterIndex: spineIndex
-                                    )
-                                }
-                            } else {
-                                jumpToSpineIndex(spineIndex)
-                            }
-                        } else {
-                            goToHref(row.entry.href)
-                        }
+                        jumpToTocRow(row.entry)
                     } label: {
                         HStack {
                             Text(row.entry.label)
@@ -689,7 +672,11 @@ struct BookReaderView: View {
                                 .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .padding(.leading, CGFloat(row.entry.depth ?? 0) * 14)
+                        // The indent is CAPPED at six levels (the Linux
+                        // reader's cap): a textbook's contents nests deeper
+                        // than that, and past six levels the labels ran off
+                        // the screen and the tree became unreadable.
+                        .padding(.leading, CGFloat(min(row.entry.depth ?? 0, 6)) * 14)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -723,7 +710,7 @@ struct BookReaderView: View {
                 }
             }
             .overlay {
-                if toc.isEmpty {
+                if tocRows.isEmpty {
                     ContentUnavailableView(
                         "No table of contents",
                         systemImage: "list.bullet.rectangle",
@@ -735,27 +722,52 @@ struct BookReaderView: View {
         .presentationDetents([.medium, .large])
     }
 
-    /// TOC row has children when a following entry sits one level deeper
-    /// before anything at this level or shallower. Flat toc (no depths —
-    /// books parsed before round 6) never shows chevrons.
+    /// The rows the sheet shows: the book's own contents, or — when it has
+    /// none — a synthesized chapter list.
+    ///
+    /// The fallback is the Linux reader's rule: a book with no contents is
+    /// still navigable by chapter, and a contents sheet that says "nothing
+    /// here" while the reader has a chapter bar is a dead end.
+    private var tocRows: [BookTocEntry] {
+        if !toc.isEmpty { return toc }
+        let count = totalChapters > 0 ? totalChapters : (book.spineCount ?? 0)
+        guard count > 0 else { return [] }
+        return (0..<count).map { index in
+            BookTocEntry(
+                label: "Chapter \(index + 1)",
+                href: "chapter-\(index)",
+                spineIndex: index,
+                depth: 0
+            )
+        }
+    }
+
+    /// TOC row has children when a following row sits DEEPER than it.
+    ///
+    /// The old rule wanted a child at exactly `depth + 1`, so a book whose
+    /// contents jumps from depth 0 to depth 2 (which is what a textbook's
+    /// Volume → Section looks like) showed a group with NO chevron: its
+    /// subtree could not be folded, and with thousands of rows the sheet
+    /// was a wall. Linux's tree rule — "every following row deeper than
+    /// this one, until a row at this level or shallower" — is the one that
+    /// survives a depth jump.
     private func tocHasChildren(_ row: TocRow) -> Bool {
-        guard let depth = row.entry.depth else { return false }
+        let depth = row.entry.depth ?? 0
         var cursor = row.offset + 1
-        while cursor < toc.count {
-            guard let d = toc[cursor].depth else { return false }
+        while cursor < tocRows.count {
+            let d = tocRows[cursor].depth ?? 0
             if d <= depth { return false }
-            if d == depth + 1 { return true }
-            cursor += 1
+            return true
         }
         return false
     }
 
-    /// The toc minus every subtree under a collapsed row (same stack rule as
-    /// the PDF outline tree).
+    /// The rows minus every subtree under a collapsed row (same stack rule
+    /// as the PDF outline tree).
     private var visibleTocRows: [TocRow] {
         var collapsedDepths: [Int] = []
         var out: [TocRow] = []
-        for (offset, entry) in toc.enumerated() {
+        for (offset, entry) in tocRows.enumerated() {
             let depth = entry.depth ?? 0
             while let top = collapsedDepths.last, depth <= top {
                 collapsedDepths.removeLast()
@@ -769,6 +781,92 @@ struct BookReaderView: View {
             }
         }
         return out
+    }
+
+    /// The rows that are FOLDED when the sheet opens: every group that is
+    /// not on the path to the chapter the reader is in.
+    ///
+    /// A textbook's contents is thousands of rows; opening it fully
+    /// expanded is the "flat wall of sections" the Linux app fixed. The
+    /// groups that CONTAIN the current chapter stay open, so the reader
+    /// lands in the right place, and everything else is folded away.
+    private func defaultCollapsedTocRows() -> Set<Int> {
+        guard !toc.isEmpty else { return [] }
+        var open: Set<Int> = []
+        if let active = activeTocRowOffset() {
+            open.insert(active)
+            open.formUnion(activeTocAncestors(of: active))
+        }
+        var collapsed: Set<Int> = []
+        for offset in toc.indices where tocHasChildren(TocRow(offset: offset, entry: toc[offset])) {
+            if !open.contains(offset) { collapsed.insert(offset) }
+        }
+        return collapsed
+    }
+
+    /// The row that names the chapter the reader is on: the first row whose
+    /// spine index is the current chapter, else the last row before it that
+    /// names a chapter at or below it (a group header often carries the
+    /// chapter its first child opens).
+    private func activeTocRowOffset() -> Int? {
+        if let exact = toc.firstIndex(where: { $0.spineIndex == chapterIndex }) {
+            return exact
+        }
+        var candidate: Int? = nil
+        for (offset, entry) in toc.enumerated() {
+            guard let spine = entry.spineIndex else { continue }
+            if spine <= chapterIndex { candidate = offset } else { break }
+        }
+        return candidate
+    }
+
+    /// The ancestors of a row: the nearest preceding row with a smaller
+    /// depth, then ITS nearest preceding smaller one, and so on. The chain
+    /// is what the Linux app opens when the reader is inside a chapter.
+    private func activeTocAncestors(of offset: Int) -> Set<Int> {
+        var ancestors: Set<Int> = []
+        var depth = toc[offset].depth ?? 0
+        var cursor = offset - 1
+        while cursor >= 0 && depth > 0 {
+            let d = toc[cursor].depth ?? 0
+            if d < depth {
+                ancestors.insert(cursor)
+                depth = d
+            }
+            cursor -= 1
+        }
+        return ancestors
+    }
+
+    /// A contents row was tapped: move the BOOK there, and — when the book
+    /// is speaking — move the VOICE there too.
+    ///
+    /// The voice part is the Linux reader's rule: without it the reader
+    /// jumps with the book still speaking the old chapter (the Nelson
+    /// report). The jump carries the row's `#anchor`, so a row that names a
+    /// SECTION lands on that section and not on the chapter's first page.
+    private func jumpToTocRow(_ entry: BookTocEntry) {
+        // Spine index first: the import already resolved it against the
+        // book's own spine, and it always lands. `display(href)` silently
+        // does nothing when the TOC href and the spine href differ in a
+        // directory prefix, percent-encoding or case — which is why "the
+        // TOC is there but tapping a chapter does nothing" was true for
+        // plenty of books.
+        guard let spineIndex = tocJumpTarget(for: entry) else {
+            goToHref(entry.href)
+            return
+        }
+        jumpToSpineIndex(spineIndex, fragment: entry.fragment)
+        // The voice follows the jump — but only when the book IS speaking.
+        // A tap on a row in a silent book must not start reading aloud.
+        if player.nowPlayingBookId == book.id.uuidString && player.state != .idle {
+            Task {
+                await BookPlaybackController.shared.jumpToChapter(
+                    book: book,
+                    chapterIndex: spineIndex
+                )
+            }
+        }
     }
 
     // MARK: - Appearance sheet
@@ -1049,7 +1147,7 @@ struct BookReaderView: View {
 
     /// Navigates to a spine index, always. Used by the TOC sheet (a row's
     /// `spineIndex`) and by the steppers.
-    private func jumpToSpineIndex(_ index: Int) {
+    private func jumpToSpineIndex(_ index: Int, fragment: String? = nil) {
         let clamped = clampedSpineIndex(index)
         pendingJumpFrom = chapterIndex
         chapterIndex = clamped
@@ -1058,7 +1156,14 @@ struct BookReaderView: View {
         // the reopen to a spot in a chapter the reader has left.
         lastKnownCFI = nil
         persistPosition()
-        webView?.evaluateJavaScript("readerGoChapter(\(clamped))", completionHandler: nil)
+        // The anchor rides along when the row named a SECTION: the engine
+        // opens the chapter and scrolls to it, so the contents row lands
+        // where the book says it does (the Linux reader's rule).
+        let anchor = fragment.map { f -> String in
+            let encoded = (try? String(data: JSONEncoder().encode(f), encoding: .utf8)) ?? "\"\""
+            return ", \(encoded)"
+        } ?? ""
+        webView?.evaluateJavaScript("readerGoChapter(\(clamped)\(anchor))", completionHandler: nil)
     }
 
     /// The spine index a TOC row jumps to. Manifest rows carry one; rows

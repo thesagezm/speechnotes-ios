@@ -233,6 +233,16 @@ final class BooksStore: ObservableObject {
     /// pass that carried the Dune moov fix to the existing library.
     nonisolated static let audioReaderRev = 2
 
+    /// The REVISION of the table-of-contents parser that writes a book's
+    /// manifest. 2 = the stack parser: every container row survives (a
+    /// Volume, a Part, a Chapter), the rows are in the document's order,
+    /// and every row carries its `#anchor` and its spine index.
+    ///
+    /// The counter is stamped into the manifest, so an ALREADY-IMPORTED
+    /// book is repaired once — on the next shelf pass — instead of needing
+    /// a re-import. (The Linux app's `TOC_VERSION = 2`, ported.)
+    nonisolated static let tocVersion = 2
+
     /// Hard ceiling on the ADAPTIVE MP4 head read (`audioChapterHeadSlice`):
     /// a faststart file whose moov exceeds the 8 MB default gets re-read to
     /// fit its declared moov end, never past this. Metadata can be
@@ -378,9 +388,16 @@ final class BooksStore: ObservableObject {
                 // Round 6: epubs with a FLAT toc (every depth nil — parsed
                 // before the drop-down TOC existed) get one re-parse so the
                 // tree can render.
+                //
+                // The TOC PARSER's revision covers the same ground and more:
+                // a manifest written by the old parser lost every container
+                // row (a Volume, a Part, a Chapter) and every section
+                // anchor — the Nelson report — and no depth test can see
+                // that, because the old parser's rows DID carry a depth. So
+                // the version counter is the gate: below 2 → re-read once,
+                // write back with 2, never again.
                 || (book.format == .epub && book.spine != nil
-                    && !(book.toc ?? []).isEmpty
-                    && (book.toc ?? []).allSatisfy { $0.depth == nil })
+                    && book.tocVersion < BooksStore.tocVersion)
                 // v1.7.2: office-normalized books imported before the
                 // document-cover work have no shelf thumbnail — one cheap
                 // re-look gives them the synthesized tile.
@@ -553,18 +570,23 @@ final class BooksStore: ObservableObject {
                           let info = try? EpubParser.parse(archive: data), !info.spine.isEmpty else { continue }
                     book.spine = info.spine
                     book.spineCount = info.spine.count
-                    if book.toc?.contains(where: { $0.depth != nil }) != true, !info.toc.isEmpty {
-                        let indexByHref = Dictionary(info.spine.enumerated().map { ($1, $0) },
-                                                     uniquingKeysWith: { first, _ in first })
-                        // depth rides along: without it this rewrite never
-                        // satisfied the flat-toc condition above (it re-parsed
-                        // EVERY launch forever) and the reader's drop-down TOC
-                        // tree never rendered — the manifest was the one place
-                        // the nesting was lost.
+                    if book.tocVersion < BooksStore.tocVersion {
+                        // The stack parser's rows: every CONTAINER keeps its
+                        // own row (a Volume, a Part, a Chapter), the rows are
+                        // in the document's order, and every row carries its
+                        // `#anchor` and the spine index of the document it
+                        // names. depth rides along — without it the reader's
+                        // drop-down TOC tree cannot render, and the manifest
+                        // was the one place the nesting was lost.
                         book.toc = info.toc.map { entry in
                             BookTocEntry(label: entry.label, href: entry.href,
-                                         spineIndex: indexByHref[entry.href], depth: entry.depth)
+                                         spineIndex: entry.spineIndex, depth: entry.depth,
+                                         fragment: entry.fragment)
                         }
+                        // The stamp is written even when the book has no
+                        // contents at all — otherwise a book with no TOC
+                        // would be re-read on every launch forever.
+                        book.tocVersion = BooksStore.tocVersion
                     }
                     if !book.hasCover, Self.isOfficeDocument(book.originalFileName),
                        let tile = Self.synthesizeDocCover(title: book.title, fileName: book.originalFileName) {
@@ -1161,15 +1183,18 @@ final class BooksStore: ObservableObject {
             // without a webview. Anchors whose href missed the spine are kept
             // but unlinked. depth rides along — the reader's drop-down TOC
             // tree reads it, and the reader already prefers this snapshot
-            // over the webview's flat toc BECAUSE of it.
+            // over the webview's flat toc BECAUSE of it. The row's `#anchor`
+            // rides along too: a row that names a SECTION opens that
+            // section, not the top of its chapter.
             if !info.toc.isEmpty {
-                let indexByHref = Dictionary(info.spine.enumerated().map { ($1, $0) },
-                                             uniquingKeysWith: { first, _ in first })
                 book.toc = info.toc.map { entry in
                     BookTocEntry(label: entry.label, href: entry.href,
-                                 spineIndex: indexByHref[entry.href], depth: entry.depth)
+                                 spineIndex: entry.spineIndex, depth: entry.depth,
+                                 fragment: entry.fragment)
                 }
             }
+            // The manifest is written by the current TOC parser.
+            book.tocVersion = BooksStore.tocVersion
         case .pdf:
             // The copy is local, so PDFDocument(url:) stays lazy — no whole
             // PDF load just to read the title (ImportService's whole-doc

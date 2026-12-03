@@ -292,7 +292,7 @@
   // and the next press computed the same target again, so the chevrons
   // looked dead. The failure is reported back so the native side can
   // correct itself.
-  window.readerGoChapter = function (index) {
+  window.readerGoChapter = function (index, fragment) {
     if (!window.BOOK || !window.RENDITION) {
       post({ type: "goChapterFailed", index: index, reason: "book-not-ready" });
       return;
@@ -305,7 +305,14 @@
     // Display by the item's href (epub.js resolves it against its own
     // spine map). The promise is watched so a rejected display is visible
     // instead of silently leaving the reader where it was.
-    var done = window.RENDITION.display(item.href);
+    //
+    // The anchor rides along when the contents row named a SECTION: a
+    // textbook's contents points at "Growth and Development" inside a
+    // chapter, and a row that opens the chapter's first page is a row
+    // that did not work (the Nelson report).
+    var href = item.href;
+    if (fragment) { href = href + '#' + fragment; }
+    var done = window.RENDITION.display(href);
     if (done && typeof done.catch === "function") {
       done.catch(function () {
         post({ type: "goChapterFailed", index: index, reason: "display-rejected" });

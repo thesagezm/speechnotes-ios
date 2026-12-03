@@ -5,9 +5,31 @@ import Foundation
 public struct EpubTocEntry: Equatable {
     public let label: String
     public let href: String
+    /// The `#anchor` the row's href carried, if any — what the reader
+    /// scrolls to INSIDE the chapter. Without it a row that names a
+    /// section can only open the chapter's first page.
+    public let fragment: String?
+    /// Index into the spine of the document this row points at, when the
+    /// row names one. Resolved at PARSE time (exact path first, file name
+    /// second), so the reader jumps without a lookup of its own.
+    public let spineIndex: Int?
     /// Nesting level from the TOC document (navPoint/ol nesting; 0 = top).
     /// The reader renders the TOC as a drop-down tree from it.
     public let depth: Int
+
+    public init(
+        label: String,
+        href: String,
+        fragment: String? = nil,
+        spineIndex: Int? = nil,
+        depth: Int
+    ) {
+        self.label = label
+        self.href = href
+        self.fragment = fragment
+        self.spineIndex = spineIndex
+        self.depth = depth
+    }
 }
 
 /// What the library list + reader need to know about an EPUB without ever
@@ -64,9 +86,23 @@ public enum EpubParser {
 
         let opfDir = directory(of: opfPath)
         let manifestByID = opf.manifest
-        let spine = opf.spineItemRefs.compactMap { id -> String? in
+        var spine = opf.spineItemRefs.compactMap { id -> String? in
             guard let href = manifestByID[id]?.href else { return nil }
             return resolve(href, relativeTo: opfDir)
+        }
+        // An EPUB3 without a spine: every document item, in MANIFEST order.
+        // The manifest order is the author's reading order, and a book
+        // without a spine is still a book — the reader must be able to
+        // walk it. (The Linux app's rule, ported.)
+        if spine.isEmpty {
+            spine = opf.manifestOrder.compactMap { item -> String? in
+                let isDocument = item.properties.isEmpty
+                    || item.properties.contains("svg")
+                guard isDocument else { return nil }
+                let lower = item.href.lowercased()
+                guard lower.hasSuffix(".xhtml") || lower.hasSuffix(".html") || lower.hasSuffix(".htm") else { return nil }
+                return resolve(item.href, relativeTo: opfDir)
+            }
         }
 
         // Cover: EPUB3 property first (explicit), EPUB2 meta fallback
@@ -78,7 +114,7 @@ public enum EpubParser {
             coverPath = resolve(item.href, relativeTo: opfDir)
         }
 
-        let toc = toc(from: opf, archive: archive, opfDir: opfDir)
+        let toc = toc(from: opf, archive: archive, opfDir: opfDir, spine: spine)
         return EpubInfo(
             title: opf.title,
             creator: opf.creator,
@@ -95,31 +131,58 @@ public enum EpubParser {
     /// spine's `toc=` attribute, else the NCX media-type in the manifest).
     /// TOC problems are never fatal — a shelf book without a TOC is still
     /// readable; navigation just falls back to the spine.
-    private static func toc(from opf: PackageDelegate.Package, archive: Data, opfDir: String) -> [EpubTocEntry] {
+    ///
+    /// The two documents are parsed SEPARATELY and the richer one wins: a
+    /// book can ship a flat EPUB3 nav next to a properly nested NCX (the
+    /// Nelson shape), and the flat nav would throw the book's hierarchy
+    /// away. The rows then carry their `#anchor` and the spine index of
+    /// the document they name, so the reader jumps straight to the
+    /// section instead of hunting for it.
+    private static func toc(
+        from opf: PackageDelegate.Package,
+        archive: Data,
+        opfDir: String,
+        spine: [String]
+    ) -> [EpubTocEntry] {
+        var navRows: [EpubTocRow] = []
         if let navItem = opf.manifest.values.first(where: { $0.properties.contains("nav") }) {
             let navPath = resolve(navItem.href, relativeTo: opfDir)
             if let navData = try? ZipReader.readEntry(navPath, in: archive) {
-                let entries = NavDelegate.run(navData)
-                if !entries.isEmpty {
-                    // Nav anchors are relative to the NAV file's directory
-                    // (usually the same as the OPF's, but never assume).
-                    let navDir = directory(of: navPath)
-                    return entries.map { entry in
-                        EpubTocEntry(label: entry.label, href: resolve(entry.href, relativeTo: navDir), depth: entry.depth)
-                    }
-                }
+                // Nav anchors are relative to the NAV file's directory
+                // (usually the same as the OPF's, but never assume).
+                navRows = EpubTocParser.nav(navData, baseDir: directory(of: navPath))
             }
         }
+
+        var ncxRows: [EpubTocRow] = []
         let ncxHref: String? = opf.spineTocID.flatMap { opf.manifest[$0]?.href }
             ?? opf.manifest.values.first(where: { $0.mediaType == "application/x-dtbncx+xml" })?.href
-        guard let ncxHref,
-              let ncxData = try? ZipReader.readEntry(resolve(ncxHref, relativeTo: opfDir), in: archive) else {
-            return []
+        if let ncxHref {
+            let ncxPath = resolve(ncxHref, relativeTo: opfDir)
+            if let ncxData = try? ZipReader.readEntry(ncxPath, in: archive) {
+                ncxRows = EpubTocParser.ncx(ncxData, baseDir: directory(of: ncxPath))
+            }
         }
-        let ncxDir = directory(of: resolve(ncxHref, relativeTo: opfDir))
-        return NcxDelegate.run(ncxData).map { entry in
-            EpubTocEntry(label: entry.label, href: resolve(entry.href, relativeTo: ncxDir), depth: entry.depth)
+
+        return EpubTocParser.richer(navRows, ncxRows).map { row in
+            EpubTocEntry(
+                label: row.label,
+                href: row.href,
+                fragment: row.fragment,
+                spineIndex: spineIndex(of: row.href, in: spine),
+                depth: row.depth
+            )
         }
+    }
+
+    /// The spine index of the document a row names.
+    ///
+    /// Exact path first, FILE NAME second: a contents row says
+    /// `chapter.xhtml`, the spine says `OEBPS/text/chapter.xhtml`, and a
+    /// suffix match of the whole path is what the reader used to do —
+    /// which never matched, so every row had to be hunted down by hand.
+    static func spineIndex(of href: String, in spine: [String]) -> Int? {
+        EpubTocParser.spineIndex(of: href, in: spine)
     }
 
     // MARK: - Path helpers
@@ -137,19 +200,7 @@ public enum EpubParser {
     /// relative `URL(fileURLWithPath:)` would anchor to the process CWD and
     /// silently leak it into every resolved path (CI-caught exactly that).
     static func resolve(_ href: String, relativeTo baseDir: String) -> String {
-        let clean = href.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? href
-        guard !clean.isEmpty else { return clean }
-        var stack = baseDir.split(separator: "/")
-        for part in clean.split(separator: "/") {
-            switch part {
-            case ".", "": continue
-            case "..":
-                if !stack.isEmpty { stack.removeLast() }
-            default:
-                stack.append(part)
-            }
-        }
-        let joined = stack.joined(separator: "/")
+        let joined = EpubTocParser.resolve(href, relativeTo: baseDir)
         return joined.removingPercentEncoding ?? joined
     }
 
@@ -188,6 +239,9 @@ public enum EpubParser {
             var language: String?
             var coverMetaID: String?
             var manifest: [String: Item] = [:]
+            /// The manifest items in the order the OPF lists them — the
+            /// fallback reading order of an EPUB3 without a spine.
+            var manifestOrder: [Item] = []
             var spineItemRefs: [String] = []
             var spineTocID: String?
             var parsedWithoutError = true
@@ -219,13 +273,15 @@ public enum EpubParser {
                 }
             } else if name == "item" {
                 if let id = attributeDict["id"], let href = attributeDict["href"] {
-                    pkg.manifest[id] = Item(
+                    let item = Item(
                         href: href,
                         mediaType: attributeDict["media-type"] ?? "",
                         properties: (attributeDict["properties"] ?? "")
                             .split(separator: " ")
                             .map(String.init)
                     )
+                    pkg.manifest[id] = item
+                    pkg.manifestOrder.append(item)
                 }
             } else if name == "itemref" {
                 if let idref = attributeDict["idref"] {
@@ -259,126 +315,6 @@ public enum EpubParser {
         func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
             pkg.parsedWithoutError = false
             pkg.errorMessage = parseError.localizedDescription
-        }
-    }
-
-    // MARK: - EPUB2 toc.ncx
-
-    private final class NcxDelegate: NSObject, XMLParserDelegate {
-        static func run(_ data: Data) -> [(label: String, href: String, depth: Int)] {
-            let delegate = NcxDelegate()
-            let parser = XMLParser(data: data)
-            parser.delegate = delegate
-            parser.shouldResolveExternalEntities = false
-            parser.parse()
-            return delegate.entries
-        }
-
-        private var entries: [(label: String, href: String, depth: Int)] = []
-        private var labelBuffers: [String] = []
-        private var pendingHrefs: [String?] = [nil]
-
-        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-            switch localName(qName ?? elementName) {
-            case "navPoint":
-                labelBuffers.append("")
-                pendingHrefs.append(nil)
-            case "content":
-                pendingHrefs[pendingHrefs.count - 1] = attributeDict["src"]
-            case "text":
-                // docTitle's <text> arrives before any navPoint opens — only
-                // reset when a navPoint's buffer actually exists.
-                if !labelBuffers.isEmpty { labelBuffers[labelBuffers.count - 1] = "" }
-            default:
-                break
-            }
-        }
-
-        func parser(_ parser: XMLParser, foundCharacters string: String) {
-            if !labelBuffers.isEmpty {
-                labelBuffers[labelBuffers.count - 1] += string
-            }
-        }
-
-        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-            guard localName(qName ?? elementName) == "navPoint", !labelBuffers.isEmpty else { return }
-            let label = labelBuffers.removeLast().trimmingCharacters(in: .whitespacesAndNewlines)
-            let href = pendingHrefs.removeLast()
-            // The label/href stacks mirror the navPoint nesting: whatever
-            // remains is this point's ancestry, so its depth is the stack it
-            // just left.
-            let depth = labelBuffers.count
-            if let href, !href.isEmpty, !label.isEmpty {
-                entries.append((label: label, href: href, depth: depth))
-            }
-        }
-    }
-
-    // MARK: - EPUB3 nav.xhtml
-
-    private final class NavDelegate: NSObject, XMLParserDelegate {
-        static func run(_ data: Data) -> [EpubTocEntry] {
-            let delegate = NavDelegate()
-            let parser = XMLParser(data: data)
-            parser.delegate = delegate
-            parser.shouldResolveExternalEntities = false
-            parser.parse()
-            // The nav document may carry several <nav> lists (toc, landmarks,
-            // page-list). Prefer the one marked epub:type~"toc"; else the first.
-            return delegate.tocNav ?? delegate.navs.first ?? []
-        }
-
-        private var navs: [[EpubTocEntry]] = []
-        private var tocNav: [EpubTocEntry]?
-        private var navIsToc = false
-        private var anchorHref: String?
-        private var anchorBuffer = ""
-        /// EPUB3 navs nest via <ol> inside <li> — the current ol depth is
-        /// each link's TOC level.
-        private var olDepth = 0
-
-        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-            let name = localName(qName ?? elementName)
-            switch name {
-            case "nav":
-                let type = attributeDict["epub:type"] ?? attributeDict["type"] ?? ""
-                navIsToc = type.split(separator: " ").contains("toc")
-                navs.append([])
-            case "ol":
-                olDepth += 1
-            case "a":
-                anchorHref = attributeDict["href"]
-                anchorBuffer = ""
-            default:
-                break
-            }
-        }
-
-        func parser(_ parser: XMLParser, foundCharacters string: String) {
-            anchorBuffer += string
-        }
-
-        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-            switch localName(qName ?? elementName) {
-            case "nav":
-                if navIsToc, tocNav == nil, let last = navs.last {
-                    tocNav = last
-                }
-                navIsToc = false
-            case "a":
-                let label = anchorBuffer
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    // Collapses the whitespace runs multi-line labels accumulate.
-                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                if let href = anchorHref, !href.isEmpty, !label.isEmpty, !navs.isEmpty {
-                    navs[navs.count - 1].append(EpubTocEntry(label: label, href: href, depth: max(0, olDepth - 1)))
-                }
-            case "ol":
-                olDepth = max(0, olDepth - 1)
-                anchorHref = nil
-            default:
-                break
-            }
         }
     }
 

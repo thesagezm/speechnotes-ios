@@ -95,15 +95,23 @@ struct BookWebView: UIViewRepresentable {
     /// row against the book's own href table (mobi.js decompresses KF8
     /// sections on demand, hence optional); the epub.js shell posts no
     /// spineIndex — nil keeps the manifest's rows authoritative there.
+    ///
+    /// The row's `#anchor` is split OFF the href into its own field, so
+    /// every row — from the manifest or from an engine — carries it the
+    /// same way, and the jump can land on the SECTION the row named
+    /// instead of on the chapter's first page.
     static func tocEntries(_ items: [[String: Any]]) -> [BookTocEntry] {
         items.compactMap { item -> BookTocEntry? in
             guard let label = item["label"] as? String,
                   let href = item["href"] as? String else { return nil }
+            let fragment = (item["fragment"] as? String)
+                ?? EpubTocParser.fragment(of: href)
             return BookTocEntry(
                 label: label,
-                href: href,
+                href: EpubTocParser.stripFragment(href),
                 spineIndex: (item["spineIndex"] as? NSNumber)?.intValue,
-                depth: (item["depth"] as? NSNumber)?.intValue
+                depth: (item["depth"] as? NSNumber)?.intValue,
+                fragment: fragment
             )
         }
     }
@@ -1114,10 +1122,14 @@ extension BookWebView {
       }
 
       // --- native -> reader commands (evaluateJavaScript) ------------------------
-      window.readerGoChapter = function (index) {
+      window.readerGoChapter = function (index, fragment) {
         // A page is already loaded, so the command always runs; an
         // out-of-range index clamps into the book and the relocation the
         // navigation reports corrects the app's bar.
+        //
+        // The anchor is ignored here: this pipeline renders PRE-PARSED
+        // chapter pages, so there is no document in the page to scroll to
+        // an anchor inside.
         navigateTo(index);
       };
       window.readerGoToHref = function (href) {

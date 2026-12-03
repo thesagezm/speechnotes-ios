@@ -36,6 +36,11 @@ struct BookTocEntry: Codable, Equatable, Hashable {
     /// Nesting level for the drop-down TOC tree (0 = top). Optional so
     /// manifests written before round 6 keep decoding.
     var depth: Int?
+    /// The `#anchor` inside the document the row names, when the row
+    /// pointed at a SECTION rather than at the chapter's top. Optional, so
+    /// manifests written before it keep decoding — and so the Linux app's
+    /// manifest (which carries the same field) reads here unchanged.
+    var fragment: String?
 }
 
 /// The library's manifest record — ONE manifest.json per book directory.
@@ -97,6 +102,18 @@ struct Book: Identifiable, Codable, Equatable, Hashable {
     var audioDuration: Double?
     var hasCover: Bool
     var toc: [BookTocEntry]?
+    /// The REVISION of the table-of-contents parser that wrote this book's
+    /// manifest. 0 = written before the counter existed, or by the old
+    /// parser (which dropped every container row and every section anchor).
+    /// 2 = the stack parser: container rows survive, the rows are in the
+    /// document's order, and every row carries its `#anchor` and its spine
+    /// index.
+    ///
+    /// The counter is what lets an ALREADY-IMPORTED book be repaired: a
+    /// manifest with a version below 2 is re-read once, on the next open,
+    /// and written back with 2 — no re-import, no shelf-wide rescan. (The
+    /// Linux app's rule, ported: `tocVersion` / `TOC_VERSION = 2`.)
+    var tocVersion: Int = 0
     var position: BookPosition?
     /// Set at import when the book parsed badly (DRM/encryption, malformed
     /// container) — the shelf explains WHY instead of shelving a silent
@@ -143,6 +160,7 @@ struct Book: Identifiable, Codable, Equatable, Hashable {
         audioDuration: Double? = nil,
         hasCover: Bool = false,
         toc: [BookTocEntry]? = nil,
+        tocVersion: Int = 0,
         position: BookPosition? = nil,
         importError: String? = nil,
         deletedAt: Date? = nil,
@@ -166,6 +184,7 @@ struct Book: Identifiable, Codable, Equatable, Hashable {
         self.audioDuration = audioDuration
         self.hasCover = hasCover
         self.toc = toc
+        self.tocVersion = tocVersion
         self.position = position
         self.importError = importError
         self.deletedAt = deletedAt
@@ -187,6 +206,63 @@ struct Book: Identifiable, Codable, Equatable, Hashable {
 
     /// How long a binned book stays on disk. Same window as notes.
     static let recycleRetentionDays = 30
+
+    // MARK: - Codable
+
+    /// The manifest's keys — spelled out because the decoder below is
+    /// hand-written.
+    enum CodingKeys: String, CodingKey {
+        case id, title, author, format, originalFileName, addedAt, lastOpenedAt
+        case spineCount, spine, pageCount, pdfChapters, pdfChapterSource, forceOCR
+        case pdfIsScanned, audioChapters, audioChapterSource, audioDuration
+        case hasCover, toc, tocVersion, position, importError, docRenderer
+        case docEngineTried, deletedAt
+    }
+
+    /// Decodes a manifest that was written by ANY version of the app.
+    ///
+    /// WHY this is hand-written: Swift's SYNTHESIZED decoder does not honour
+    /// a property's default value — a `var flag: Bool = false` that is
+    /// missing from the JSON makes the whole decode throw
+    /// `keyNotFound`, and the shelf's loader skips a manifest it cannot
+    /// decode (`try? … else { continue }`). So every field with a default
+    /// (the OCR flag, the foliate-tried flag, the TOC version) was a
+    /// landmine: a book imported before that field existed was not merely
+    /// missing the flag, it was INVISIBLE — and, because the backfill that
+    /// would have rewritten its manifest only ever sees books that decoded,
+    /// it could never be repaired either.
+    ///
+    /// `decodeIfPresent … ?? default` is the rule here: a manifest written
+    /// before a field existed decodes with that field's default, exactly as
+    /// the comments on those fields always claimed.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.author = try container.decodeIfPresent(String.self, forKey: .author)
+        self.format = try container.decode(BookFormat.self, forKey: .format)
+        self.originalFileName = try container.decode(String.self, forKey: .originalFileName)
+        self.addedAt = try container.decode(Date.self, forKey: .addedAt)
+        self.lastOpenedAt = try container.decodeIfPresent(Date.self, forKey: .lastOpenedAt)
+        self.spineCount = try container.decodeIfPresent(Int.self, forKey: .spineCount)
+        self.spine = try container.decodeIfPresent([String].self, forKey: .spine)
+        self.pageCount = try container.decodeIfPresent(Int.self, forKey: .pageCount)
+        self.pdfChapters = try container.decodeIfPresent([PdfChapter].self, forKey: .pdfChapters)
+        self.pdfChapterSource = try container.decodeIfPresent(String.self, forKey: .pdfChapterSource)
+        self.forceOCR = try container.decodeIfPresent(Bool.self, forKey: .forceOCR) ?? false
+        self.pdfIsScanned = try container.decodeIfPresent(Bool.self, forKey: .pdfIsScanned)
+        self.audioChapters = try container.decodeIfPresent([AudioChapter].self, forKey: .audioChapters)
+        self.audioChapterSource = try container.decodeIfPresent(String.self, forKey: .audioChapterSource)
+        self.audioDuration = try container.decodeIfPresent(Double.self, forKey: .audioDuration)
+        self.hasCover = try container.decodeIfPresent(Bool.self, forKey: .hasCover) ?? false
+        self.toc = try container.decodeIfPresent([BookTocEntry].self, forKey: .toc)
+        self.tocVersion = try container.decodeIfPresent(Int.self, forKey: .tocVersion) ?? 0
+        self.position = try container.decodeIfPresent(BookPosition.self, forKey: .position)
+        self.importError = try container.decodeIfPresent(String.self, forKey: .importError)
+        self.docRenderer = try container.decodeIfPresent(String.self, forKey: .docRenderer)
+        self.docEngineTried = try container.decodeIfPresent(Bool.self, forKey: .docEngineTried) ?? false
+        self.deletedAt = try container.decodeIfPresent(Date.self, forKey: .deletedAt)
+    }
 }
 
 extension Book {

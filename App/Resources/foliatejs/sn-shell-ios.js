@@ -745,7 +745,7 @@ boot()
 // The exact names BookWebView.evaluateJavaScript drives — same commands the
 // epub.js shell answers, landing on the view (in-renderer, immediate).
 
-window.readerGoChapter = index => {
+window.readerGoChapter = (index, fragment) => {
     const target = parseInt(index, 10)
     if (!Number.isFinite(target)) return
     // The epub shell's exact contract, so the native side needs no special
@@ -770,13 +770,23 @@ window.readerGoChapter = index => {
         post({ type: 'goChapterFailed', index: target, reason: 'bad-target' })
         return
     }
+    // The anchor rides along when the contents row named a SECTION: a
+    // textbook's contents points at "Growth and Development" inside a
+    // chapter, and a row that opens the chapter's first page is a row that
+    // did not work (the Nelson report). foliate resolves "href#anchor"
+    // against its own sections.
+    let destination = target
+    if (fragment) {
+        const section = view.book.sections[target]
+        if (section && section.href) destination = section.href + '#' + fragment
+    }
     // foliate's own goTo swallows its errors (it logs and resolves), so the
     // jump cannot report a failure through a rejection — the range check
     // above is what stands in for it.
     // The position is reported once the jump settles: a section with no
     // text reports NO relocation of its own, and the bar would stay behind
     // on the chapter it came from.
-    view.goTo(target).then(() => reportPosition()).catch(() => {})
+    view.goTo(destination).then(() => reportPosition()).catch(() => {})
 }
 window.readerGoToHref = href => {
     if (!view || !href) return
