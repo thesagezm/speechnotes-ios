@@ -280,9 +280,9 @@ struct MarkdownPreviewView: View {
                 .lineSpacing(lineSpacing)
                 .padding(.bottom, blockGap)
         case .bulletList(let items):
-            listRows(items, markerBuilder: { _, _ in "•" })
+            listRows(items, markers: MarkdownText.bulletListMarkers(for: items))
         case .orderedList(let items):
-            listRows(items, markerBuilder: { index, _ in "\(index + 1)." })
+            listRows(items, markers: MarkdownText.orderedListMarkers(for: items))
         case .quote(_, let spans):
             HStack(alignment: .top, spacing: 10) {
                 // E-Ink: the quote rule goes solid ink and square — a crisp
@@ -358,9 +358,13 @@ struct MarkdownPreviewView: View {
 
     /// Lists render with nesting indentation and task checkboxes; completed
     /// tasks read with a strikethrough.
+    ///
+    /// The markers come from `MarkdownText` — the same strings the native
+    /// prose text view uses — so the two renderers cannot disagree about
+    /// how a list is numbered (each nesting level counts on its own).
     private func listRows(
         _ items: [MarkdownText.ListItem],
-        markerBuilder: @escaping (Int, MarkdownText.ListItem) -> String
+        markers: [String]
     ) -> some View {
         VStack(alignment: .leading, spacing: listRowSpacing) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
@@ -370,7 +374,7 @@ struct MarkdownPreviewView: View {
                             .foregroundStyle(item.isDone ? Color.accentColor : .secondary)
                             .font(.callout)
                     } else {
-                        Text(markerBuilder(index, item))
+                        Text(index < markers.count ? markers[index] : "•")
                             .foregroundStyle(.secondary)
                     }
                     styledSpans(item.spans.isEmpty ? [.plain(item.text)] : item.spans)

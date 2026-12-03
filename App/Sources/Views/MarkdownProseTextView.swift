@@ -250,8 +250,31 @@ struct MarkdownProseTextView: UIViewRepresentable {
                     to: result,
                     baseFont: paragraph.font,
                     color: paragraph.color,
-                    accent: accent
+                    accent: accent,
+                    paragraphStyle: paragraph.style
                 )
+                // The PARAGRAPH BREAK. Without it every block and every
+                // list item is ONE TextKit paragraph: only the FIRST
+                // block's paragraph style would apply to the whole note
+                // (so the block gaps, the line spacing and the list
+                // indents all came from one heading), and the blocks ran
+                // together on a single line — the v1.8.3 device report
+                // "the text collapses on itself" and "the numbering does
+                // not show". One newline per paragraph is what makes each
+                // block its own paragraph again.
+                //
+                // The newline carries the paragraph's own style, so the
+                // break belongs to the paragraph it ends.
+                result.append(NSAttributedString(
+                    string: "\n",
+                    attributes: [
+                        .font: paragraph.font,
+                        .paragraphStyle: paragraph.style
+                    ]
+                ))
+                // The range INCLUDES the newline: a selection that ends on
+                // the break still belongs to the block it closes, and the
+                // offset mapper clamps it to the block's own text.
                 let range = NSRange(location: start, length: result.length - start)
                 entries.append((range: range, spoken: spokenText(for: paragraph)))
             }
@@ -285,14 +308,14 @@ struct MarkdownProseTextView: UIViewRepresentable {
         case .bulletList(let items):
             return listParagraphs(
                 items: items,
-                markers: items.indices.map { _ in "•\t" },
+                markers: MarkdownText.bulletListMarkers(for: items),
                 style: style,
                 accent: accent
             )
         case .orderedList(let items):
             return listParagraphs(
                 items: items,
-                markers: items.indices.map { "\($0 + 1).\t" },
+                markers: MarkdownText.orderedListMarkers(for: items),
                 style: style,
                 accent: accent
             )
@@ -311,24 +334,39 @@ struct MarkdownProseTextView: UIViewRepresentable {
         accent: UIColor
     ) -> [Paragraph] {
         let bodyFont = UIFont.systemFont(ofSize: style.bodyFontSize)
+        // The marker column is decided by the WIDEST marker in this list
+        // (a task item wears a checkbox glyph, which is wider than any
+        // number). A fixed 20pt column broke the moment the list reached
+        // "10." — the marker was wider than the tab stop, so the text
+        // jumped past the hanging indent and the numbers stopped lining
+        // up ("the numbering does not show", v1.8.3 device report).
+        let markerTexts = items.enumerated().map { index, item -> String in
+            if item.isTask { return item.isDone ? "☑" : "☐" }
+            return index < markers.count ? markers[index] : "•"
+        }
+        let widestMarker = markerTexts.map { width(of: $0, font: bodyFont) }.max() ?? 0
+        // 20pt is the column a single-digit list has always had; a wider
+        // marker only ever widens it.
+        let markerColumn = max(20, ceil(widestMarker) + 8)
         return items.enumerated().map { index, item in
             var paragraphStyle = NSMutableParagraphStyle()
             let indent = CGFloat(item.level) * 16
+            let textColumn = indent + markerColumn
             paragraphStyle.firstLineHeadIndent = indent
-            paragraphStyle.headIndent = indent + 20
-            paragraphStyle.tabStops = [NSTextTab(textAlignment: .left, location: indent + 20)]
+            paragraphStyle.headIndent = textColumn
+            paragraphStyle.tabStops = [NSTextTab(textAlignment: .left, location: textColumn)]
             paragraphStyle.lineSpacing = style.lineSpacing
             // Between rows the list's own gap; after the LAST row the
             // block gap the SwiftUI list carries as its bottom padding.
             paragraphStyle.paragraphSpacing = index == items.count - 1 ? style.blockGap : style.listRowSpacing
-            let marker = index < markers.count ? markers[index] : "•\t"
             let prefix: String
             var prefixColor = UIColor.secondaryLabel
             if item.isTask {
                 prefix = (item.isDone ? "☑\t" : "☐\t")
                 prefixColor = accent
             } else {
-                prefix = marker
+                let marker = index < markers.count ? markers[index] : "•"
+                prefix = marker + "\t"
             }
             return Paragraph(
                 prefix: prefix,
@@ -341,6 +379,12 @@ struct MarkdownProseTextView: UIViewRepresentable {
         }
     }
 
+    /// The rendered width of a string in a font — the marker column is
+    /// measured, not guessed.
+    private static func width(of text: String, font: UIFont) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: font]).width
+    }
+
     /// One styled span → attributed text. The flags come from the AST, so
     /// the emphasis is the SAME emphasis the SwiftUI preview shows.
     private static func appendSpans(
@@ -348,7 +392,8 @@ struct MarkdownProseTextView: UIViewRepresentable {
         to result: NSMutableAttributedString,
         baseFont: UIFont,
         color: UIColor,
-        accent: UIColor
+        accent: UIColor,
+        paragraphStyle: NSParagraphStyle
     ) {
         for span in spans {
             if span.math != nil {
@@ -365,13 +410,20 @@ struct MarkdownProseTextView: UIViewRepresentable {
                 let font = UIFont(descriptor: descriptor, size: size)
                 result.append(NSAttributedString(string: span.text, attributes: [
                     .font: font,
-                    .foregroundColor: accent
+                    .foregroundColor: accent,
+                    .paragraphStyle: paragraphStyle
                 ]))
                 continue
             }
             var attributes: [NSAttributedString.Key: Any] = [
                 .font: spanFont(for: span, base: baseFont),
-                .foregroundColor: color
+                .foregroundColor: color,
+                // The paragraph style rides EVERY run, not only the marker:
+                // TextKit takes a paragraph's style from its first
+                // character, and a block whose first character is prose
+                // (every heading and paragraph) would otherwise fall back
+                // to the DEFAULT style — no block gap, no line spacing.
+                .paragraphStyle: paragraphStyle
             ]
             if span.strike {
                 attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue

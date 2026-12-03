@@ -115,6 +115,56 @@ public enum MarkdownText {
         public var spoken: String { math?.spoken ?? text }
     }
 
+    // MARK: - List markers
+
+    /// The marker each item of an ORDERED list wears: "1.", "2.", "3." …
+    ///
+    /// GFM numbers every NESTING LEVEL on its own: the first item under a
+    /// new parent starts at 1 again. The marker used to be the item's
+    /// index in the whole list, so a nested list read "1. 2. 3. 4." across
+    /// two levels — the second level continued the first's count, and the
+    /// reader saw a list that never restarted.
+    ///
+    /// A task item still takes a number (it occupies a line of the list),
+    /// even though the reader sees a checkbox in its place — the count
+    /// after it must not shift.
+    ///
+    /// PURE: the marker is the same string for the SwiftUI renderer and
+    /// for the native text view, so the two can never disagree about what
+    /// a list looks like.
+    public static func orderedListMarkers(for items: [ListItem]) -> [String] {
+        // One counter per nesting level. `counters[0]` is the top level's.
+        var counters: [Int: Int] = [:]
+        var markers: [String] = []
+        markers.reserveCapacity(items.count)
+        var previousLevel = 0
+        for item in items {
+            let level = max(0, item.level)
+            // Climbing back out of a level ENDS that level's run: the
+            // deeper counters restart, so the next parent gets its own
+            // "1." — never the continuation of the previous parent's.
+            if level < previousLevel {
+                for deeper in counters.keys where deeper > level {
+                    counters[deeper] = 0
+                }
+            }
+            let number = (counters[level] ?? 0) + 1
+            counters[level] = number
+            markers.append("\(number).")
+            previousLevel = level
+        }
+        return markers
+    }
+
+    /// The marker each item of a BULLET list wears: "•".
+    ///
+    /// One marker for every item — a bullet list has no numbering to
+    /// get wrong, but the shape is kept so both renderers take the same
+    /// path.
+    public static func bulletListMarkers(for items: [ListItem]) -> [String] {
+        Array(repeating: "•", count: items.count)
+    }
+
     /// Inline run for the preview: text, native images, tappable links.
     public enum InlineRun: Equatable {
         /// A styled piece of prose. The flags come from the AST — cmark

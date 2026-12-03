@@ -447,4 +447,71 @@ final class MarkdownTextTests: XCTestCase {
             return XCTFail("mixed paragraph must not be lifted to an image block")
         }
     }
+
+    // MARK: - List markers
+
+    /// A flat ordered list numbers 1, 2, 3 — the simple case.
+    func testOrderedMarkersNumberAFlatList() {
+        let items = [
+            MarkdownText.ListItem(text: "one"),
+            MarkdownText.ListItem(text: "two"),
+            MarkdownText.ListItem(text: "three")
+        ]
+        XCTAssertEqual(MarkdownText.orderedListMarkers(for: items), ["1.", "2.", "3."])
+    }
+
+    /// A NESTED level numbers on its own: the first item under a parent
+    /// starts at 1, not where the outer level left off.
+    func testOrderedMarkersRestartPerNestingLevel() {
+        let items = [
+            MarkdownText.ListItem(level: 0, text: "one"),
+            MarkdownText.ListItem(level: 1, text: "one-a"),
+            MarkdownText.ListItem(level: 1, text: "one-b"),
+            MarkdownText.ListItem(level: 0, text: "two"),
+            MarkdownText.ListItem(level: 1, text: "two-a")
+        ]
+        XCTAssertEqual(
+            MarkdownText.orderedListMarkers(for: items),
+            ["1.", "1.", "2.", "2.", "1."]
+        )
+    }
+
+    /// Three levels: each level counts on its own, and climbing back out
+    /// ends the deeper run so the next parent starts fresh.
+    func testOrderedMarkersRestartWhenTheListClimbsBackOut() {
+        let items = [
+            MarkdownText.ListItem(level: 0, text: "part"),
+            MarkdownText.ListItem(level: 1, text: "chapter"),
+            MarkdownText.ListItem(level: 2, text: "section"),
+            MarkdownText.ListItem(level: 1, text: "chapter two"),
+            MarkdownText.ListItem(level: 0, text: "part two"),
+            MarkdownText.ListItem(level: 1, text: "chapter three")
+        ]
+        XCTAssertEqual(
+            MarkdownText.orderedListMarkers(for: items),
+            ["1.", "1.", "1.", "2.", "2.", "1."]
+        )
+    }
+
+    /// A task item occupies a line of the list: the count after it must
+    /// not shift (the reader sees a checkbox in its place, but the list
+    /// still counts it).
+    func testOrderedMarkersCountTaskItems() {
+        let items = [
+            MarkdownText.ListItem(text: "todo", isTask: true, isDone: false),
+            MarkdownText.ListItem(text: "done", isTask: true, isDone: true),
+            MarkdownText.ListItem(text: "plain")
+        ]
+        XCTAssertEqual(MarkdownText.orderedListMarkers(for: items), ["1.", "2.", "3."])
+    }
+
+    /// A bullet list has no numbering to get wrong — every item wears the
+    /// same marker.
+    func testBulletMarkersAreTheSameForEveryItem() {
+        let items = [
+            MarkdownText.ListItem(level: 0, text: "one"),
+            MarkdownText.ListItem(level: 1, text: "one-a")
+        ]
+        XCTAssertEqual(MarkdownText.bulletListMarkers(for: items), ["•", "•"])
+    }
 }
