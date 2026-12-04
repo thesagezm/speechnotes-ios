@@ -25,22 +25,23 @@ STATE OF THE TREE (as of this handoff)
                                           html-to-markdown.js, the walker harness,
                                           and the DELETION of PaywallBypass.swift +
                                           bpc.en.user.js + bpc_func.js)
-  STILL UNCOMMITTED:
-    ?? HANDOFF-import-books-editing.md  (the previous round's handoff — commit it
-                                          as a docs commit or delete it; it is
-                                          superseded by this file)
-    ?? HANDOFF-feed-import-and-books.md  (this file)
-    !! PROGRESS_LOG.md HAS NO ENTRY FOR THE IMPORT ROUND YET — the code commit
-       (cce4b35) exists, the log entry does NOT. Write it and commit it as a
-       separate `PROGRESS_LOG: … [ci skip]` commit.
-  NOT PUSHED: origin/batch-c-d-session is still at 6f2eda6. Seven commits are
-  waiting to go (72fd91a … cce4b35).
+  STILL UNCOMMITTED: nothing. The tree is clean.
+  ALREADY DONE SINCE THIS HANDOFF WAS WRITTEN (do NOT redo them):
+    8cd53af PROGRESS_LOG: the feed parser, and the import without the paywall
+            pass [ci skip]   ← the import round's log entry, which this file
+              used to say was owed
+    6a84de5 docs(import): the pipeline without the paywall pass, the feeds
+            and the image capture   ← Docs/WEB-ARTICLE-IMPORT.md rewritten,
+              VENDOR-NOTES.md's BPC rows removed, README updated, and two
+              stale package comments corrected
+  NOT PUSHED: origin/batch-c-d-session is still at 6f2eda6. Thirteen commits
+  are waiting to go (72fd91a … 6a84de5).
   No CI run has been dispatched for this round.
 
 The three things the user asked for: (4) the website import rewrite, (5)
 "speak from here" in books, (6) note editing + selection.
   (6) DONE and committed.
-  (4) DONE and committed (code) — the PROGRESS_LOG entry is still owed.
+  (4) DONE and committed — code, PROGRESS_LOG entry and docs.
   (5) NOT STARTED. That is the next agent's job.
 
 =====================================================================
@@ -206,29 +207,31 @@ Practical shape (from the old handoff, still right):
   Keep the title "Read from here" — the notes use that.
 
 =====================================================================
-THE PROGRESS_LOG ENTRY THE IMPORT ROUND STILL OWES
+THE PROGRESS_LOG ENTRY FOR THE IMPORT ROUND — DONE (8cd53af)
 =====================================================================
-Write it at the TOP of PROGRESS_LOG.md (newest first), in the house voice
-(narrative, specific, the WHY behind every non-obvious decision — read the
-last three entries). It should cover: the bypass's removal and WHY (it
-never worked, it cost a second webview pass on every import), the timing
-cuts, the legacy stripper's removal, the three parser bugs the tests found,
-the feed → one note rule and its three rules, the image capture with the
-referer, and the paywall DIAGNOSTIC (the note now says so).
-Commit it separately: `PROGRESS_LOG: … [ci skip]`.
+It is written, at the TOP of PROGRESS_LOG.md, in the house voice. It covers
+the bypass's removal and WHY (it never worked, it cost a second webview
+pass on every import), the timing cuts, the legacy stripper's removal, the
+three parser bugs the tests found, the feed → one note rule and its three
+rules, the image capture with the referer, and the paywall DIAGNOSTIC (the
+note now says so). Do not write it again.
+What is STILL owed in PROGRESS_LOG.md: the FINAL entry, recording the green
+CI run and the artifact path (step 6 of the finish line).
 
 =====================================================================
-DOCS TO UPDATE
+DOCS — DONE, except the last one
 =====================================================================
-  * Docs/WEB-ARTICLE-IMPORT.md — the pipeline changed: no bypass, the new
-    timings, the feed path, the image capture, the legacy stripper's end.
-  * App/Resources/JS/VENDOR-NOTES.md — the two BPC rows come OUT (the
-    scripts are deleted), and the walker's relative-link change is worth a
-    line.
-  * README.md — the import features (feeds as one note, images cached at
-    import).
-  * PROGRESS_LOG.md — the entry above, plus a final one recording the green
-    CI run and the artifact path.
+  ALREADY DONE in 6a84de5:
+    * Docs/WEB-ARTICLE-IMPORT.md — rewritten for the new pipeline: no
+      bypass, the new timings (table), the feed path, the image capture, the
+      legacy stripper's end.
+    * App/Resources/JS/VENDOR-NOTES.md — the two BPC rows are OUT, and the
+      walker's relative-link change has a line.
+    * README.md — the import features (feeds as one note, images cached at
+      import).
+  STILL OWED:
+    * PROGRESS_LOG.md — the FINAL entry recording the green CI run and the
+      artifact path (the import round's own entry is already in).
 
 =====================================================================
 HOUSE RULES (read before editing)
@@ -243,15 +246,14 @@ HOUSE RULES (read before editing)
 - GIT IS FINE IN THIS SESSION (the main session's bash runs git quickly;
   it was the SUBAGENT sandboxes that hung on git — and the user has asked
   for NO subagents, do the work directly).
-- After committing, PUSH: `git push origin batch-c-d-session`. All seven
-  commits go together.
+- After committing, PUSH: `git push origin batch-c-d-session`. All thirteen
+  waiting commits go together.
 - Suggested commit split for what is left:
     1. `fix(reading): speak from here in every book format` (BookWebView /
        BookReaderView / BookPDFReaderView) + `PROGRESS_LOG: … [ci skip]`
-    2. `docs: the import pipeline, the feeds and the image capture`
-       (Docs/WEB-ARTICLE-IMPORT.md, VENDOR-NOTES.md, README.md) — or fold
-       the docs into the commits above, the house style allows either.
-    3. the PROGRESS_LOG entry for the IMPORT round (cce4b35) — still owed.
+    2. the final `PROGRESS_LOG: … [ci skip]` recording the green CI run and
+       the artifact path (step 6 of the finish line).
+  The import round's docs and log entry are DONE — do not redo them.
 
 =====================================================================
 VERIFICATION ON THIS BOX (no Swift toolchain; docker has one)
