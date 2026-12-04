@@ -83,10 +83,12 @@ final class EpubInfoTests: XCTestCase {
         XCTAssertEqual(info.spine, ["OEBPS/chap1.xhtml", "OEBPS/chap2.xhtml"])
         // Cover via <meta name="cover" content="cover-image"> → manifest href.
         XCTAssertEqual(info.coverPath, "OEBPS/cover.jpg")
-        // TOC via toc.ncx (the spine's toc= target).
+        // TOC via toc.ncx (the spine's toc= target). Each row carries the
+        // SPINE INDEX of the document it names, resolved at parse time —
+        // the contents row has to know which spine item to jump to.
         XCTAssertEqual(info.toc, [
-            EpubTocEntry(label: "Chapter One", href: "OEBPS/chap1.xhtml", depth: 0),
-            EpubTocEntry(label: "Chapter Two", href: "OEBPS/chap2.xhtml", depth: 0),
+            EpubTocEntry(label: "Chapter One", href: "OEBPS/chap1.xhtml", spineIndex: 0, depth: 0),
+            EpubTocEntry(label: "Chapter Two", href: "OEBPS/chap2.xhtml", spineIndex: 1, depth: 0),
         ])
     }
 
@@ -100,10 +102,11 @@ final class EpubInfoTests: XCTestCase {
         XCTAssertEqual(info.spine, ["OEBPS/text/chap1.xhtml", "OEBPS/text/chap2.xhtml"])
         XCTAssertEqual(info.coverPath, "OEBPS/images/cover.jpg")
         // nav.xhtml picked over any other <nav>; whitespace runs in multi-line
-        // labels collapse; hrefs resolve relative to text/.
+        // labels collapse; hrefs resolve relative to text/ — and each row
+        // carries the spine index of the document it names.
         XCTAssertEqual(info.toc, [
-            EpubTocEntry(label: "The Beginning", href: "OEBPS/text/chap1.xhtml", depth: 0),
-            EpubTocEntry(label: "The Middle Years", href: "OEBPS/text/chap2.xhtml", depth: 0),
+            EpubTocEntry(label: "The Beginning", href: "OEBPS/text/chap1.xhtml", spineIndex: 0, depth: 0),
+            EpubTocEntry(label: "The Middle Years", href: "OEBPS/text/chap2.xhtml", spineIndex: 1, depth: 0),
         ])
         // Cover bytes round-trip through the resolved subdirectory path.
         let cover = try ZipReader.readEntry(info.coverPath!, in: fixture("sample-epub3"))

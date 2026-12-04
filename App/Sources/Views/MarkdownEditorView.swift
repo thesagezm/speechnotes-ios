@@ -289,7 +289,7 @@ struct MarkdownEditorView: UIViewRepresentable {
                 if attemptsLeft > 0 {
                     DispatchQueue.main.async { [weak textView] in
                         guard let textView else { return }
-                        claimKeyboard(textView, attemptsLeft: attemptsLeft - 1)
+                        self.claimKeyboard(textView, attemptsLeft: attemptsLeft - 1)
                     }
                 }
                 return

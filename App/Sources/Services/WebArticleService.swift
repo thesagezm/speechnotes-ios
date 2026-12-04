@@ -345,7 +345,9 @@ final class WebArticleService {
                 }
                 var results: [(Int, String?)] = []
                 for await result in group { results.append(result) }
-                return results.sorted { $0.0 < $1.0 }.map(\.1)
+                // `.map { $0.1 }`, not `.map(\.1)` — Swift key paths cannot
+                // index a tuple's elements.
+                return results.sorted { $0.0 < $1.0 }.map { $0.1 }
             }
             out.append(contentsOf: pages)
             index += chunk.count
@@ -559,7 +561,7 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
     /// tears the pass down. `sourceURL` is the article's real URL
     /// (loadHTMLString leaves webView.url at about:blank).
     func extract(load: (WKWebView) -> Void, route: WebArticle.Route, sourceURL: URL?) async -> WebArticle? {
-        await MainActor.run { load(webview) }
+        await MainActor.run { load(webView) }
         startedAt = Date()
 
         // Settle poll — state is only ever touched on main (delegate

@@ -141,7 +141,12 @@ struct MarkdownPreviewView: View {
                 // The same filter the fetcher applies (https only), so the
                 // index holds exactly what `remoteImageURLs(in:)` enumerates
                 // and what `removeImages(for:)` can later delete.
-                let urls = remoteTargets.compactMap(RemoteImageStore.flexibleURL)
+                //
+                // `flexibleURL` takes an `allowHTTP:` flag, so it cannot be
+                // passed as a bare function reference any more — the call
+                // says "https only" explicitly, which is what the filter
+                // below wanted anyway.
+                let urls = remoteTargets.compactMap { RemoteImageStore.flexibleURL($0, allowHTTP: false) }
                     .filter { $0.scheme?.lowercased() == "https" }
                 RemoteImageStore.record(urls: urls, noteId: realId)
             }

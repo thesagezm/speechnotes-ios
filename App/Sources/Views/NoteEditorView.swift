@@ -926,18 +926,16 @@ struct NoteEditorView: View {
                     selection: $selectionUTF16,
                     onCaretMoved: { updateSlashMenu() },
                     textScale: theme.previewTextScale,
-                    // The focus token: "Edit" bumps it, the editor takes
-                    // the keyboard. The title field yields the moment the
-                    // editor has it.
-                    focusRequest: focusRequest,
-                    onFocusChanged: { focused in
-                        if focused { titleFocused = false }
-                    },
                     // "Play from selection" rides the built-in long-press
                     // menu (the same logic as the ⋯ menu's "Play from
                     // caret"). The offset handed over is the MENU'S OWN
                     // range — the loupe can move the selection after the
                     // editor last reported one.
+                    //
+                    // The memberwise initializer takes the arguments in
+                    // DECLARATION order (canPlayFromSelection before
+                    // focusRequest) — Swift rejects a call that reorders
+                    // them, which is why these two sit here.
                     canPlayFromSelection: { offset in
                         player.state == .idle && playFromSelectionOffset(at: offset) != nil
                     },
@@ -950,6 +948,13 @@ struct NoteEditorView: View {
                             at: caret,
                             note: currentNote
                         )
+                    },
+                    // The focus token: "Edit" bumps it, the editor takes
+                    // the keyboard. The title field yields the moment the
+                    // editor has it.
+                    focusRequest: focusRequest,
+                    onFocusChanged: { focused in
+                        if focused { titleFocused = false }
                     }
                 )
                 .font(.body)
