@@ -345,9 +345,13 @@ final class WebArticleService {
                 }
                 var results: [(Int, String?)] = []
                 for await result in group { results.append(result) }
-                // `.map { $0.1 }`, not `.map(\.1)` — Swift key paths cannot
-                // index a tuple's elements.
-                return results.sorted { $0.0 < $1.0 }.map { $0.1 }
+                // The group's `returning:` type is [(Int, String?)] — the
+                // index rides along so the pages can be put back in the
+                // order the feed listed them. A bare `.map { $0.1 }` would
+                // drop the index and no longer match that type; and
+                // `.map(\.1)` cannot be used at all, because a Swift key
+                // path cannot index a tuple's elements.
+                return results.sorted { $0.0 < $1.0 }.map { ($0.0, $0.1) }
             }
             out.append(contentsOf: pages)
             index += chunk.count
