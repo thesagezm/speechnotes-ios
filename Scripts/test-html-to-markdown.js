@@ -250,5 +250,29 @@ check('svg and video dropped inside paragraphs',
   md(el('div', {}, el('p', {}, text('before '), el('svg', {}, text('<path/>')), el('video', { src: 'x.mp4' }), text(' after')))),
   'before after');
 
+// ---- 12. feed entry bodies (the feed import path) ----
+// A feed entry's body is an HTML FRAGMENT that arrives in one piece. It is
+// walked exactly like an article's DOM, with the ENTRY's own URL as the
+// base — so a relative image or link inside a feed resolves against the
+// entry page, not against the feed.
+check('feed entry: heading + paragraph + list',
+  md(el('div', {},
+    el('h2', {}, text('The entry title')),
+    el('p', {}, text('The entry body.')),
+    el('ul', {}, el('li', {}, text('one')), el('li', {}, text('two')))), 'https://site.example/feed.xml', 'The entry title'),
+  'The entry body.\n\n- one\n- two');
+check('feed entry: relative image resolves against the ENTRY url',
+  md(el('div', {}, el('p', {}, el('img', { src: '/media/pic.jpg', alt: 'Pic' }))), 'https://site.example/posts/1'),
+  '![Pic](https://site.example/media/pic.jpg)');
+check('feed entry: relative link resolves against the ENTRY url',
+  md(el('div', {}, el('p', {}, el('a', { href: 'story' }, text('Read on')))), 'https://site.example/posts/1'),
+  '[Read on](https://site.example/posts/story)');
+check('feed entry: a body that opens with its own title drops the duplicate',
+  md(el('div', {}, el('h1', {}, text('The entry title')), el('p', {}, text('Body.'))), 'https://site.example/posts/1', 'The entry title'),
+  'Body.');
+check('feed entry: an ad paragraph is dropped like anywhere else',
+  md(el('div', {}, el('p', {}, text('Advertisement')), el('p', {}, text('The story.')))),
+  'The story.');
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

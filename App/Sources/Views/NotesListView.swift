@@ -709,9 +709,8 @@ struct NotesListView: View {
     /// Fetches a web article and lands its reader text as a note. Every
     /// share channel funnels here: clipboard link, drag & drop, the
     /// speechnotes://?url= scheme, raw https:// open-URLs and the
-    /// "Import from Web Address…" prompt. On failure the legacy tag-strip
-    /// gets one try, and the link itself becomes the note last — a share
-    /// is never silently dropped.
+    /// "Import from Web Address…" prompt. The link itself becomes the note
+    /// last — a share is never silently dropped.
     private func importWebArticle(_ url: URL) {
         guard !isFetchingArticle else {
             ToastCenter.shared.show("Already fetching an article…")
@@ -725,21 +724,13 @@ struct NotesListView: View {
             // and `isFetchingArticle` always resets — a backgrounded
             // import can no longer wedge the importer with a hung
             // "Already fetching an article…" state.
-            // `??`'s RHS is an autoclosure and cannot take `await` — the
-            // fallback chain is spelled out as branches instead.
-            let fetched: WebArticle?
-            if let primary = await WebArticleService.shared.article(from: url) {
-                fetched = primary
-            } else if let text = await ImportService.legacyWebsiteText(from: url) {
-                fetched = WebArticle(
-                    title: url.host ?? "Web article",
-                    byline: nil, siteName: nil, excerpt: nil,
-                    text: text, markdown: nil,
-                    sourceURL: url, route: .legacyStripped
-                )
-            } else {
-                fetched = nil
-            }
+            //
+            // There is NO legacy fallback any more: the old regex
+            // tag-stripper saved the page's navigation labels and footer
+            // as if they were the article (the "bad format" in the report).
+            // A note that says "I could not read this" beats one that
+            // pretends.
+            let fetched = await WebArticleService.shared.article(from: url)
             await MainActor.run {
                 isFetchingArticle = false
                 guard let fetched else {
@@ -766,6 +757,13 @@ struct NotesListView: View {
                     // derived title shown in rows and the title field.
                     text = title + "\n\n" + text
                 }
+                // A page that LOOKED walled: the capture is the public part
+                // only, and the note says so instead of letting the reader
+                // find out at the paywall. The bypass is gone — there is
+                // nothing more to fetch.
+                if fetched.paywalled {
+                    text += "\n\n> This article looks paywalled — only what was public was captured."
+                }
                 // A tappable source, and the display renderer speaks it as
                 // just "Source" when Render Markdown is on.
                 text += "\n\n[Source](\(url.absoluteString))"
@@ -780,7 +778,9 @@ struct NotesListView: View {
                     UserDefaults.standard.set(true, forKey: "renderMarkdown")
                 }
                 addNote(text: text)
-                ToastCenter.shared.show("Article imported")
+                ToastCenter.shared.show(
+                    fetched.route == .feed ? "Feed imported" : "Article imported"
+                )
             }
         }
     }

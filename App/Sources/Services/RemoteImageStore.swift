@@ -184,15 +184,20 @@ enum RemoteImageStore {
 
     /// Every remote (web) image URL a markdown body references — the same
     /// extraction the preview uses, so the index and the prefetch see exactly
-    /// what will render. Local `speechnotes://` targets are excluded, and so
-    /// is plain http (ATS blocks it; the fetcher only speaks https).
-    static func remoteImageURLs(in markdown: String) -> [URL] {
+    /// what will render. Local `speechnotes://` targets are excluded.
+    ///
+    /// Plain http is excluded by default (the ordinary "image typed into a
+    /// note" path stays https-only); the IMPORT path passes
+    /// `allowHTTP: true`, because a publisher's own page may still serve
+    /// its images over http and the note would otherwise show a broken
+    /// image forever.
+    static func remoteImageURLs(in markdown: String, allowHTTP: Bool = false) -> [URL] {
         var out: [URL] = []
         func collect(_ target: String) {
             guard NoteImageStore.parseLocalTarget(target) == nil,
-                  let url = flexibleURL(target),
+                  let url = flexibleURL(target, allowHTTP: allowHTTP),
                   let scheme = url.scheme?.lowercased(),
-                  scheme == "https" else { return }
+                  scheme == "https" || (allowHTTP && scheme == "http") else { return }
             out.append(url)
         }
         for block in MarkdownText.blocks(markdown) {
@@ -215,8 +220,8 @@ enum RemoteImageStore {
     /// is strict — one raw space or an unencoded non-ASCII path character
     /// makes it nil, and the image silently degraded to a photo glyph.
     ///
-    /// The fallback encodes ONLY the characters a paste can leave raw, using
-    /// a set that does NOT include the URL's structural delimiters. Encoding
+    /// The fallback encodes ONLY the characters a paste can leave raw, using a
+    /// set that does NOT include the URL's structural delimiters. Encoding
     /// with `.urlQueryAllowed` (the obvious choice) leaves `? & + ; = : @ $`
     /// unescaped, which is what makes it wrong here: in `https://x/a b&c.jpg`
     /// the space gets encoded but the raw `&` still parses as a query
@@ -226,10 +231,13 @@ enum RemoteImageStore {
     ///
     /// A well-formed string is returned untouched (the fallback only runs
     /// when the strict parse failed).
-    static func flexibleURL(_ string: String) -> URL? {
-        if let url = URL(string: string) { return url }
+    static func flexibleURL(_ string: String, allowHTTP: Bool = false) -> URL? {
+        let allowed: Set<String> = allowHTTP ? ["http", "https"] : ["https"]
+        if let url = URL(string: string), allowed.contains(url.scheme?.lowercased() ?? "") {
+            return url
+        }
         guard let encoded = string.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
-        guard let url = URL(string: encoded), url.scheme?.lowercased() == "https" else { return nil }
+        guard let url = URL(string: encoded), allowed.contains(url.scheme?.lowercased() ?? "") else { return nil }
         return url
     }
 
@@ -238,23 +246,47 @@ enum RemoteImageStore {
     /// multi-gigabyte target in a note body killed the app by jetsam.
     static let maxImageBytes = 25 * 1024 * 1024
 
+    /// The user agent the import path sends with an image request.
+    ///
+    /// WHY it matters: a publisher's CDN answers a request that does not
+    /// look like a browser (and carries no referer) with 403 — the note
+    /// arrived full of broken-image glyphs. The same mobile-Safari agent
+    /// the article fetch uses is what a page's own images expect.
+    static let mobileSafariUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
     /// Fetches `url` with a hard byte cap, streaming: the read aborts as
     /// soon as the cap is crossed (or immediately, for free, when the
-    /// server's declared Content-Length exceeds it). https only — plain
-    /// http never worked here (ATS blocks it), so accepting the scheme
+    /// server's declared Content-Length exceeds it). https only by default —
+    /// plain http never worked here (ATS blocks it), so accepting the scheme
     /// only produced silent failures. A truncated or errored stream
     /// returns nil — never a partial image worth storing.
-    static func fetchCapped(_ url: URL, maxBytes: Int = maxImageBytes) async -> Data? {
+    ///
+    /// `headers` carries the request's own headers (the import path sends
+    /// the article's referer and a browser user agent), and `allowHTTP`
+    /// opens the plain-http scheme for that same path.
+    static func fetchCapped(
+        _ url: URL,
+        maxBytes: Int = maxImageBytes,
+        headers: [String: String] = [:],
+        allowHTTP: Bool = false
+    ) async -> Data? {
         // Diagnostics first: "web images don't render" was reported with no
         // way to tell an http-only link from a dead host from a decode
         // failure, and every one of those looks identical in the UI (a photo
         // glyph). Each rejection below says which it was — filter the log
         // for `web image` to see the reason for a given URL.
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" else {
+        let scheme = url.scheme?.lowercased()
+        let schemeOK = scheme == "https" || (allowHTTP && scheme == "http")
+        guard schemeOK else {
             Log.shared.error("Web image skipped (not https): \(url.absoluteString.prefix(120))")
             return nil
         }
-        guard let (stream, response) = try? await URLSession.shared.bytes(from: url) else {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        guard let (stream, response) = try? await URLSession.shared.bytes(for: request) else {
             Log.shared.error("Web image fetch failed (transport): \(url.absoluteString.prefix(120))")
             return nil
         }
@@ -299,5 +331,81 @@ enum RemoteImageStore {
                 store(data, for: url)
             }
         }
+    }
+
+    // MARK: - Import-time image capture
+
+    /// The bounds an imported article's images are fetched under.
+    static let maxImportImages = 60
+    static let maxImportImageBytes = 8 * 1024 * 1024
+    /// How many image requests are in flight at once.
+    static let importImageConcurrency = 6
+    /// The whole capture's time budget. Past it, no NEW image is started —
+    /// the note still saves with its image URLs, and the preview's own
+    /// prefetch picks the stragglers up later.
+    static let importImageBudget: TimeInterval = 20
+
+    /// Downloads the images an imported body names, with the page's OWN
+    /// referer and a browser user agent, and stores them in the URL-keyed
+    /// disk cache.
+    ///
+    /// WHY this exists: the preview's prefetch fetches referer-less, and
+    /// most publisher CDNs answer that with 403 — the imported article
+    /// arrived full of broken-image glyphs ("no images" in the device
+    /// report). Fetching them at import time, with the referer the page
+    /// itself would have sent, puts the bytes in the cache: the preview
+    /// renders from disk (no second request, no 403), and the images
+    /// survive a reopen offline.
+    ///
+    /// Returns the number of images cached.
+    @discardableResult
+    static func cacheImages(
+        in markdown: String,
+        referer: URL?,
+        limit: Int = maxImportImages,
+        maxBytes: Int = maxImportImageBytes,
+        concurrency: Int = importImageConcurrency,
+        budget: TimeInterval = importImageBudget
+    ) async -> Int {
+        let urls = Array(remoteImageURLs(in: markdown, allowHTTP: true).prefix(limit))
+        guard !urls.isEmpty else { return 0 }
+        var headers: [String: String] = ["User-Agent": mobileSafariUserAgent]
+        if let referer {
+            headers["Referer"] = referer.absoluteString
+        }
+        let deadline = Date().addingTimeInterval(budget)
+        var cached = 0
+        var index = 0
+        while index < urls.count {
+            // The budget stops NEW work, not the work in flight.
+            if Date() >= deadline { break }
+            let chunk = Array(urls[index..<min(index + concurrency, urls.count)])
+            let results = await withTaskGroup(of: Bool.self, returning: [Bool].self) { group in
+                for url in chunk {
+                    group.addTask {
+                        if loadData(for: url) != nil { return true }
+                        guard let data = await fetchCapped(
+                            url,
+                            maxBytes: maxBytes,
+                            headers: headers,
+                            allowHTTP: true
+                        ) else { return false }
+                        store(data, for: url)
+                        return true
+                    }
+                }
+                var out: [Bool] = []
+                for await ok in group { out.append(ok) }
+                return out
+            }
+            cached += results.filter { $0 }.count
+            index += chunk.count
+        }
+        if cached < urls.count {
+            Log.shared.info("Web image capture: \(cached) of \(urls.count) cached (budget \(Int(budget))s)")
+        } else {
+            Log.shared.info("Web image capture: \(cached) images cached")
+        }
+        return cached
     }
 }

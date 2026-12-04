@@ -18,6 +18,11 @@ struct WebArticle {
     /// fall back to `text`.
     let markdown: String?
     let sourceURL: URL
+    /// The page LOOKED walled: the heuristics found paywall markers and
+    /// what was captured is the public part only. The import says so —
+    /// a note that pretends to be the whole article is a lie the reader
+    /// only discovers at the paywall.
+    let paywalled: Bool
 
     enum Route: String {
         /// URLSession fetch, readability on the fetched HTML — the fast
@@ -26,14 +31,32 @@ struct WebArticle {
         /// Offscreen webview navigation, JS on (app-shell pages whose
         /// article only exists after render).
         case rendered
-        /// Offscreen webview navigation with the BPC userscript injected —
-        /// the paywall pass.
-        case bypass
-        /// The pre-Readability tag-strip (ImportService.legacyWebsiteText),
-        /// wrapped so a legacy import lands in the same note shape.
-        case legacyStripped = "legacy"
+        /// A syndication feed, parsed as a feed and imported as ONE note.
+        case feed
     }
     let route: Route
+
+    init(
+        title: String,
+        byline: String?,
+        siteName: String?,
+        excerpt: String?,
+        text: String,
+        markdown: String?,
+        sourceURL: URL,
+        route: Route,
+        paywalled: Bool = false
+    ) {
+        self.title = title
+        self.byline = byline
+        self.siteName = siteName
+        self.excerpt = excerpt
+        self.text = text
+        self.markdown = markdown
+        self.sourceURL = sourceURL
+        self.route = route
+        self.paywalled = paywalled
+    }
 
     /// Strict shared-text → URL normalization used by the Notes importer.
     /// The parser lives in SpeechLogic; this wrapper keeps the share-sheet
@@ -43,23 +66,24 @@ struct WebArticle {
     }
 }
 
-/// URL → article text, in three passes of increasing cost:
+/// URL → article text, in two passes of increasing cost:
 ///
 /// 1. DIRECT — plain URLSession fetch (Safari-ish UA), then Readability on
 ///    the fetched HTML inside a headless WKWebView (`loadHTMLString`). Most
-///    pages finish here in one round-trip and its result stands whenever the
-///    bypass pass doesn't beat it.
-/// 2. BYPASS — a fresh EPHEMERAL webview navigation with the Bypass Paywalls
-///    Clean userscript (shim + bpc_func.js + bpc.en.user.js, vendored in
-///    App/Resources/JS) injected at document start. Runs for EVERY import
-///    while the toggle is on (default): on clean pages it reproduces the
-///    same article, on walled ones its cookie/localStorage surgery and
-///    archive fallbacks (archive.ph et al. through the GM bridge) recover
-///    the full text, and `bypassResultWins` picks the better result. The
-///    fresh store is the "clear cookies" half of BPC's recipe.
-/// 3. RENDERED — plain webview load for JS app shells when the bypass
-///    toggle is off (or the scripts are missing) and the fetch found
-///    nothing.
+///    pages finish here in one round-trip.
+/// 2. RENDERED — a plain webview load for JS app shells, when the fetch
+///    found nothing.
+///
+/// A FEED is neither: it is parsed as a feed (the `FeedParser` in the
+/// package) and imported as ONE note — the feed's title, then every entry
+/// as a section with its title, date and body. The good readers (Feeder,
+/// ReadYou, CapyReader, Twine) all follow that rule, and the first of
+/// their three rules is FEED-FIRST: never scrape a feed as a page.
+///
+/// The paywall BYPASS is gone (it never produced a usable result and cost
+/// a second full webview pass on every import). What is left of it is the
+/// DIAGNOSTIC: when the page looks walled, the import says so instead of
+/// quietly handing over a teaser.
 ///
 /// The service is used from background import tasks; WKWebView work is
 /// hopped to the main actor internally (creation, delegate callbacks,
@@ -71,9 +95,6 @@ struct WebArticle {
 final class WebArticleService {
 
     struct Options {
-        /// Run the BPC bypass pass on every import. (The Appearance toggle
-        /// that gated this was removed 2026-11-19 — bypass always runs.)
-        var allowBypass = true
         /// Try the plain rendered pass before giving up (JS app shells).
         var allowRenderedFallback = true
     }
@@ -86,14 +107,16 @@ final class WebArticleService {
     fileprivate static let maxPageBytes = 3 * 1024 * 1024
     fileprivate static let maxTextChars = 200_000
 
-    /// Settle windows: after the last navigation/bridge event, how long to
-    /// let page JS (and BPC's reload/archive cycles) keep working before
-    /// extracting. The bypass window is longer because BPC frequently
-    /// reloads the page and fetches an archive copy after first paint.
-    private static let settleQuiet: TimeInterval = 2.5
-    private static let bypassSettleQuiet: TimeInterval = 4.0
-    private static let settleCap: TimeInterval = 20
-    private static let bypassSettleCap: TimeInterval = 40
+    /// Settle windows: after the last navigation event, how long to let
+    /// page JS keep working before extracting. They are SHORT on purpose —
+    /// the old windows (2.5 s quiet, 20 s cap) were sized for the bypass
+    /// pass, whose reloads had to be waited out. Without it, a plain
+    /// article is ready long before the window closes.
+    private static let settleQuiet: TimeInterval = 1.5
+    private static let settleCap: TimeInterval = 10
+    /// The batch conversion (a feed's entry bodies) loads a blank page and
+    /// runs one JS call: it needs a shorter window than a real navigation.
+    private static let conversionQuiet: TimeInterval = 0.8
     /// Hard bound on the final extraction JS call. WKWebView's
     /// `evaluateJavaScript` has NO internal timeout: if the app is
     /// backgrounded mid-import, page JS is suspended and the call can hang
@@ -102,17 +125,32 @@ final class WebArticleService {
     /// article…". Abandoning the call after this bound (WebKit offers no
     /// cancellation; the webview is torn down right after) is what keeps
     /// backgrounded imports from wedging the importer permanently.
-    fileprivate static let extractionTimeout: TimeInterval = 15
+    fileprivate static let extractionTimeout: TimeInterval = 8
+
+    /// How many feed entries get the FULL article (their own page fetched
+    /// and read) when the feed carries only a teaser. Bounded on purpose:
+    /// each one costs a fetch plus a Readability pass.
+    private static let maxFullTextEntries = 6
+    /// How many entry pages are fetched at the same time.
+    private static let pageFetchConcurrency = 3
+    /// A feed note's body cap.
+    private static let maxFeedBodyChars = 400_000
+
+    /// Entry dates, in the reader's own locale.
+    private static let feedDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        return formatter
+    }()
 
     private let fetchSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = 15
         config.httpAdditionalHeaders = [
             // Plenty of CDNs 403 the default URLSession UA; a mobile
             // Safari one is what the page would have seen in a browser.
-            // The bypass pass needs no special UA — BPC picks per-site UAs
-            // for its own GM fetches.
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            "User-Agent": RemoteImageStore.mobileSafariUserAgent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         ]
@@ -123,68 +161,60 @@ final class WebArticleService {
 
     func article(from url: URL, options: Options = Options()) async -> WebArticle? {
         guard url.scheme == "http" || url.scheme == "https" else { return nil }
-        let bypassAvailable = options.allowBypass && PaywallBypass.loadScripts() != nil
+        guard let fetched = await fetch(url) else { return nil }
 
-        var direct: WebArticle?
-        /// Whether the DIRECT pass's result looks like a wall's teaser.
-        /// It does NOT gate the bypass pass (the bypass runs for every
-        /// import anyway) — it decides which of the two results WINS when
-        /// both came back (see PaywallHeuristics.bypassWins).
-        var directPaywalled = false
+        // FEED-FIRST: a feed is a feed, never a page to scrape. The
+        // content type is the first signal, the first bytes the fallback
+        // (servers mislabel feeds more often than they mislabel pages).
+        if FeedParser.isFeed(contentType: fetched.contentType, data: fetched.data),
+           let feed = FeedParser.parse(data: fetched.data) {
+            Log.shared.info("WebArticle: feed import (\(feed.format.rawValue), \(feed.entries.count) entries) — \(url.absoluteString)")
+            let article = await importFeed(feed, sourceURL: url)
+            await captureImages(for: article)
+            return article
+        }
 
-        if let html = await fetchHTML(url) {
-            if let parsed = await parse(html: html, baseURL: url) {
-                direct = parsed
-                // Heuristics stay as the DIAGNOSTIC: they log WHY a page
-                // looks walled. They no longer gate the bypass pass —
-                // a wall that kept its markers out of the HTML sails
-                // past them, and the bypass runs for every import anyway.
-                let inspection = PaywallHeuristics.inspect(
-                    html: html,
-                    extractedTextLength: parsed.text.count
-                )
-                directPaywalled = inspection.paywalled
-                if inspection.paywalled {
-                    Log.shared.info("WebArticle: paywall signals (\(inspection.reasons.joined(separator: "; "))) — \(url.absoluteString)")
-                }
-                if !inspection.paywalled, parsed.text.count >= 40 {
-                    Log.shared.info("WebArticle: direct import (\(parsed.text.count) chars) — \(url.absoluteString)")
-                }
+        guard let html = fetched.text else { return nil }
+        var article: WebArticle?
+        if let parsed = await parse(html: html, baseURL: url) {
+            // The heuristics stay as the DIAGNOSTIC: they say WHY a page
+            // looks walled. They do NOT try to defeat it — the bypass is
+            // gone — they only tell the reader that what follows is the
+            // public part.
+            let inspection = PaywallHeuristics.inspect(
+                html: html,
+                extractedTextLength: parsed.text.count
+            )
+            article = WebArticle(
+                title: parsed.title,
+                byline: parsed.byline,
+                siteName: parsed.siteName,
+                excerpt: parsed.excerpt,
+                text: parsed.text,
+                markdown: parsed.markdown,
+                sourceURL: parsed.sourceURL,
+                route: parsed.route,
+                paywalled: inspection.paywalled
+            )
+            if inspection.paywalled {
+                Log.shared.info("WebArticle: paywall signals (\(inspection.reasons.joined(separator: "; "))) — \(url.absoluteString)")
             } else {
-                Log.shared.info("WebArticle: readability found nothing in fetched HTML — \(url.absoluteString)")
+                Log.shared.info("WebArticle: direct import (\(parsed.text.count) chars) — \(url.absoluteString)")
+            }
+        } else {
+            Log.shared.info("WebArticle: readability found nothing in fetched HTML — \(url.absoluteString)")
+        }
+
+        if article == nil, options.allowRenderedFallback {
+            // Last resort for JS app shells: render the page and extract
+            // from the live DOM.
+            if let rendered = await render(url: url) {
+                Log.shared.info("WebArticle: rendered fallback import (\(rendered.text.count) chars) — \(url.absoluteString)")
+                article = rendered
             }
         }
-
-        // BPC ON EVERY IMPORT (the default): the bypass pass runs for every
-        // article, not only when the heuristics fired. On clean pages it
-        // reproduces the same article and `bypassResultWins` keeps the
-        // direct one; on walled ones its cookie/localStorage surgery and
-        // archive fallbacks (GM.xmlHttpRequest bridge → archive.ph et al.)
-        // recover the text the plain fetch could never see.
-        if bypassAvailable {
-            Log.shared.info("WebArticle: BPC pass starting — \(url.absoluteString)")
-            if let bypassed = await render(url: url, bypass: true) {
-                if Self.bypassResultWins(bypassed, over: direct, directPaywalled: directPaywalled) {
-                    Log.shared.info("WebArticle: BPC pass won (\(bypassed.text.count) chars vs \(direct?.text.count ?? 0)) — \(url.absoluteString)")
-                    return bypassed
-                }
-                Log.shared.info("WebArticle: BPC pass produced \(bypassed.text.count) chars — not better than direct, keeping direct")
-            } else {
-                Log.shared.info("WebArticle: BPC pass produced nothing — \(url.absoluteString)")
-            }
-        }
-
-        if let direct { return direct }
-
-        // Last resort for JS app shells: render the page WITHOUT any
-        // userscript and extract from the live DOM. Reached when the bypass
-        // toggle is off (or scripts missing) and the fetch found nothing —
-        // and when a BPC pass itself extracted nothing from a shell page.
-        if options.allowRenderedFallback, let rendered = await render(url: url, bypass: false) {
-            Log.shared.info("WebArticle: rendered fallback import (\(rendered.text.count) chars) — \(url.absoluteString)")
-            return rendered
-        }
-        return nil
+        await captureImages(for: article)
+        return article
     }
 
     /// A local .html/.htm file saved from a browser: same Readability
@@ -198,32 +228,159 @@ final class WebArticleService {
         return await parse(html: html, baseURL: nil)
     }
 
-    /// DIRECT pass's comparison rule: the bypass result must beat the
-    /// direct one by a real margin, not by navigation chrome noise.
-    /// Which of the two passes' results the import keeps.
+    // MARK: - Feeds
+
+    /// A feed becomes ONE note: the feed's title, then every entry as a
+    /// section — `## Title`, the date, and the body.
     ///
-    /// The decision itself lives in the package (`PaywallHeuristics.
-    /// bypassWins`) so the logic-tests job pins it: the plain rule is
-    /// "the bypass must be clearly longer", and the exception is a DIRECT
-    /// result the heuristics flagged as a WALL — that one is a teaser, and
-    /// an equally long bypass result beats it.
-    private static func bypassResultWins(
-        _ bypassed: WebArticle,
-        over direct: WebArticle?,
-        directPaywalled: Bool = false
-    ) -> Bool {
-        PaywallHeuristics.bypassWins(
-            bypassedLength: bypassed.text.count,
-            directLength: direct?.text.count ?? 0,
-            directPaywalled: directPaywalled
+    /// The three rules of the readers that get feeds right (Feeder,
+    /// ReadYou, CapyReader, Twine) are all here: FEED-FIRST (this
+    /// function), OWN THE IMAGES (the images are fetched with the
+    /// page's referer and cached, not left to a referer-less preview
+    /// prefetch that the CDNs refuse), and the FULL CONTENT rule (an
+    /// entry that carries only a teaser gets its own page fetched and
+    /// read — bounded, because each one costs a fetch and a Readability
+    /// pass).
+    private func importFeed(_ feed: Feed, sourceURL: URL) async -> WebArticle? {
+        let entries = Array(feed.entries.prefix(FeedParser.maxEntries))
+        guard !entries.isEmpty else { return nil }
+
+        // The entries whose feed body is only a teaser.
+        let teaserIndices = entries.indices.filter {
+            entries[$0].needsFullText && entries[$0].link != nil
+        }.prefix(Self.maxFullTextEntries)
+
+        // Their pages, fetched a few at a time.
+        var pageHTML: [Int: String] = [:]
+        if !teaserIndices.isEmpty {
+            let links = teaserIndices.compactMap { entries[$0].link }
+            let pages = await fetchPages(links)
+            for (offset, page) in pages.enumerated() {
+                guard let page, offset < teaserIndices.count else { continue }
+                pageHTML[teaserIndices[offset]] = page
+            }
+        }
+
+        // ONE webview pass: every entry body AND every fetched page turns
+        // into markdown in a single JS call.
+        var documents: [ConversionDocument] = []
+        var slots: [Int] = []
+        for (index, entry) in entries.enumerated() {
+            documents.append(ConversionDocument(
+                kind: .body,
+                html: entry.bodyHTML,
+                base: entry.link ?? sourceURL,
+                title: entry.title
+            ))
+            slots.append(index)
+        }
+        for index in teaserIndices {
+            guard let html = pageHTML[index] else { continue }
+            documents.append(ConversionDocument(
+                kind: .page,
+                html: html,
+                base: entries[index].link ?? sourceURL,
+                title: entries[index].title
+            ))
+            slots.append(index)
+        }
+        let markdowns = await convert(documents: documents)
+
+        // The entry's own body is the fallback; the fetched page's full
+        // article wins when there is one.
+        var bodyByEntry: [Int: String] = [:]
+        for (position, markdown) in markdowns.enumerated() {
+            guard position < slots.count else { break }
+            let slot = slots[position]
+            if documents[position].kind == .page {
+                if !markdown.isEmpty { bodyByEntry[slot] = markdown }
+            } else {
+                bodyByEntry[slot] = markdown
+            }
+        }
+
+        // The note body: one section per entry.
+        var sections: [String] = []
+        for (index, entry) in entries.enumerated() {
+            let heading = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var section = "## \(heading.isEmpty ? "Untitled" : heading)"
+            if let date = entry.published {
+                section += "\n\n*\(Self.feedDateFormatter.string(from: date))*"
+            }
+            if let link = entry.link {
+                section += "\n\n[\(heading.isEmpty ? "Entry" : heading)](\(link.absoluteString))"
+            }
+            let body = (bodyByEntry[index] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty {
+                section += "\n\n" + body
+            }
+            sections.append(section)
+        }
+        let markdown = String(sections.joined(separator: "\n\n").prefix(Self.maxFeedBodyChars))
+        guard markdown.count >= 40 else { return nil }
+
+        let title = feed.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return WebArticle(
+            title: title.isEmpty ? (sourceURL.host ?? "Feed") : title,
+            byline: nil,
+            siteName: feed.link?.host,
+            excerpt: nil,
+            text: MarkdownText.plainText(markdown),
+            markdown: markdown,
+            sourceURL: sourceURL,
+            route: .feed
         )
+    }
+
+    /// Fetches the entry pages a feed points at, a few at a time. The
+    /// results keep the order of the URLs.
+    private func fetchPages(_ urls: [URL]) async -> [String?] {
+        var out: [String?] = []
+        var index = 0
+        while index < urls.count {
+            let chunk = Array(urls[index..<min(index + Self.pageFetchConcurrency, urls.count)])
+            let pages = await withTaskGroup(of: (Int, String?).self, returning: [(Int, String?)].self) { group in
+                for (offset, url) in chunk.enumerated() {
+                    group.addTask { (offset, await self.fetchPageHTML(url)) }
+                }
+                var results: [(Int, String?)] = []
+                for await result in group { results.append(result) }
+                return results.sorted { $0.0 < $1.0 }.map(\.1)
+            }
+            out.append(contentsOf: pages)
+            index += chunk.count
+        }
+        return out
+    }
+
+    /// One entry page, as HTML. nil when the page cannot be fetched or is
+    /// too big to be an article.
+    private func fetchPageHTML(_ url: URL) async -> String? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await fetchSession.data(for: request) else {
+            Log.shared.info("WebArticle: entry page fetch failed — \(url.absoluteString)")
+            return nil
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            return nil
+        }
+        guard data.count <= Self.maxPageBytes else { return nil }
+        return String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
     }
 
     // MARK: - Fetch
 
-    private func fetchHTML(_ url: URL) async -> String? {
+    private struct FetchedPage {
+        let data: Data
+        let text: String?
+        let contentType: String?
+    }
+
+    private func fetch(_ url: URL) async -> FetchedPage? {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = 15
         guard let (data, response) = try? await fetchSession.data(for: request) else {
             Log.shared.error("WebArticle: fetch failed — \(url.absoluteString)")
             return nil
@@ -237,8 +394,13 @@ final class WebArticleService {
             Log.shared.error("WebArticle: page too large (\(data.count) bytes) — \(url.absoluteString)")
             return nil
         }
-        return String(data: data, encoding: .utf8)
+        let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .isoLatin1)
+        return FetchedPage(
+            data: data,
+            text: text,
+            contentType: http.value(forHTTPHeaderField: "Content-Type")
+        )
     }
 
     // MARK: - Passes
@@ -249,7 +411,7 @@ final class WebArticleService {
     /// not worth blocking on, and the settle window bounds the whole pass.
     private func parse(html: String, baseURL: URL?) async -> WebArticle? {
         let pass = await MainActor.run {
-            HeadlessArticlePass(bypass: false, quiet: Self.settleQuiet, cap: Self.settleCap)
+            HeadlessArticlePass(quiet: Self.settleQuiet, cap: Self.settleCap)
         }
         return await pass.extract(
             load: { webview in
@@ -260,42 +422,80 @@ final class WebArticleService {
         )
     }
 
-    /// A real navigation. `bypass: true` injects the BPC userscript stack
-    /// into a fresh ephemeral webview.
-    private func render(url: URL, bypass: Bool) async -> WebArticle? {
-        let scripts: PaywallBypass.Scripts? = bypass ? PaywallBypass.loadScripts() : nil
-        guard !(bypass && scripts == nil) else { return nil }
+    /// A real navigation — for JS app shells whose article only exists
+    /// after the page runs.
+    private func render(url: URL) async -> WebArticle? {
         let pass = await MainActor.run {
-            HeadlessArticlePass(
-                bypass: bypass,
-                scripts: scripts,
-                quiet: bypass ? Self.bypassSettleQuiet : Self.settleQuiet,
-                cap: bypass ? Self.bypassSettleCap : Self.settleCap
-            )
+            HeadlessArticlePass(quiet: Self.settleQuiet, cap: Self.settleCap)
         }
         return await pass.extract(
             load: { webview in
                 webview.load(URLRequest(url: url))
             },
-            route: bypass ? .bypass : .rendered,
+            route: .rendered,
             sourceURL: url
         )
     }
+
+    /// The batch conversion (a feed's entry bodies and the pages fetched
+    /// for their full text) — ONE webview, ONE JS call.
+    private func convert(documents: [ConversionDocument]) async -> [String] {
+        guard !documents.isEmpty else { return [] }
+        let pass = await MainActor.run {
+            HeadlessArticlePass(quiet: Self.conversionQuiet, cap: Self.settleCap)
+        }
+        return await pass.convert(documents: documents)
+    }
+
+    // MARK: - Images
+
+    /// The images the imported body names, fetched NOW with the page's own
+    /// referer and a browser user agent, and cached on disk.
+    ///
+    /// WHY: the preview's prefetch fetches referer-less, and most
+    /// publisher CDNs answer that with 403 — the imported article arrived
+    /// with broken-image glyphs. Catching them at import time means the
+    /// preview renders from the disk cache (no second request, no 403), and
+    /// the images survive a reopen offline.
+    private func captureImages(for article: WebArticle?) async {
+        guard let article, let markdown = article.markdown else { return }
+        await RemoteImageStore.cacheImages(in: markdown, referer: article.sourceURL)
+    }
+}
+
+// MARK: - Feed conversion documents
+
+/// One document the batch conversion turns into markdown: either a feed
+/// entry's own body (HTML) or the entry's page, fetched whole.
+struct ConversionDocument {
+    enum Kind: String {
+        /// A feed entry's body — HTML, walked as it stands.
+        case body
+        /// The entry's own page — HTML, read for its article.
+        case page
+    }
+    let kind: Kind
+    let html: String
+    /// The page the HTML came from: relative links and images resolve
+    /// against it.
+    let base: URL
+    /// The entry's title — a body that opens with the same heading does
+    /// not print it twice.
+    let title: String
 }
 
 // MARK: - Headless webview pass
 
-/// One offscreen WKWebView, its navigation delegate, and (for the bypass
-/// pass) the `bpcFetch` bridge. Not a long-lived object: built per pass,
-/// torn down when `extract` returns.
+/// One offscreen WKWebView, its navigation delegate, and the extraction
+/// scripts. Not a long-lived object: built per pass, torn down when
+/// `extract` returns.
 ///
-/// Settle model: every navigation event (start/finish/fail) and every GM
-/// bridge round-trip bumps `lastActivity`. The poller declares the page
-/// settled `quiet` seconds after the last event (BPC's reloads and archive
-/// fetches keep it alive), or at `cap` hard-stops. Extraction then runs
-/// Readability against a CLONE of the live DOM, so BPC's unhiding work is
-/// captured but not mutated by the extraction itself.
-private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+/// Settle model: every navigation event (start/finish/fail) bumps
+/// `lastActivity`. The poller declares the page settled `quiet` seconds
+/// after the last event, or at `cap` hard-stops. Extraction then runs
+/// Readability against a CLONE of the live DOM, so the page is not mutated
+/// by the extraction itself.
+private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
 
     private let webView: WKWebView
     private var lastActivity = Date()
@@ -326,12 +526,12 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScrip
         return source
     }()
 
-    init(bypass: Bool, scripts: PaywallBypass.Scripts? = nil, quiet: TimeInterval, cap: TimeInterval) {
+    init(quiet: TimeInterval, cap: TimeInterval) {
         self.quiet = quiet
         self.cap = cap
         let config = WKWebViewConfiguration()
-        // Fresh jar per pass — the "clear cookies" half of the BPC recipe
-        // (metered walls), and no cross-import state at all.
+        // A fresh jar per pass — no state carried from one import to the
+        // next, and no cookie jar the reader did not ask for.
         config.websiteDataStore = .nonPersistent()
         let controller = config.userContentController
         if let readability = Self.readabilitySource {
@@ -348,41 +548,22 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScrip
                 forMainFrameOnly: true
             ))
         }
-        if bypass, let scripts {
-            // Order matters: the shim defines GM before bpc_func/bpc use
-            // it; the userscript manager would honor @require the same way.
-            for source in [scripts.shim, scripts.library, scripts.main] {
-                controller.addUserScript(WKUserScript(
-                    source: source,
-                    injectionTime: .atDocumentStart,
-                    forMainFrameOnly: true
-                ))
-            }
-        }
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
         super.init()
-        // WKWebView COPIES the configuration at creation, so the bridge
-        // registration (which passes `self`) attaches to the live copy's
-        // controller — and both statements can only run after super.init().
-        if bypass {
-            webView.configuration.userContentController.add(self, name: "bpcFetch")
-        }
         webView.navigationDelegate = self
     }
 
     // MARK: Extraction driver
 
     /// Runs `load`, waits for the page to settle, extracts, and always
-    /// detaches the bridge (the content controller retains its handler —
-    /// the pass would never deallocate otherwise). `sourceURL` is the
-    /// article's real URL (loadHTMLString leaves webView.url at
-    /// about:blank).
+    /// tears the pass down. `sourceURL` is the article's real URL
+    /// (loadHTMLString leaves webView.url at about:blank).
     func extract(load: (WKWebView) -> Void, route: WebArticle.Route, sourceURL: URL?) async -> WebArticle? {
-        await MainActor.run { load(webView) }
+        await MainActor.run { load(webview) }
         startedAt = Date()
 
         // Settle poll — state is only ever touched on main (delegate
-        // callbacks, bridge), so each tick hops over to read it.
+        // callbacks), so each tick hops over to read it.
         while true {
             try? await Task.sleep(nanoseconds: 300_000_000)
             if Task.isCancelled { break }
@@ -391,14 +572,40 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScrip
         }
 
         let article = await readabilityExtract(route: route, sourceURL: sourceURL)
-        await MainActor.run {
-            self.webView.configuration.userContentController
-                .removeScriptMessageHandler(forName: "bpcFetch")
-            self.webView.configuration.userContentController.removeAllUserScripts()
-            self.webView.navigationDelegate = nil
-            self.webView.stopLoading()
-        }
+        await MainActor.run { self.tearDown() }
         return article
+    }
+
+    /// The batch conversion: many documents, ONE webview, ONE JS call.
+    ///
+    /// A feed's entry bodies and the pages fetched for their full text do
+    /// not need a navigation each — the HTML is already here, and
+    /// `DOMParser` turns it into a document in memory. One call for the
+    /// whole feed is what keeps a 100-entry feed an import of seconds
+    /// rather than minutes.
+    func convert(documents: [ConversionDocument]) async -> [String] {
+        await MainActor.run {
+            self.webView.loadHTMLString(
+                "<html><head><meta charset=\"utf-8\"></head><body></body></html>",
+                baseURL: documents.first?.base
+            )
+        }
+        startedAt = Date()
+        while true {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if Task.isCancelled { break }
+            let settled = await MainActor.run { self.isSettled() }
+            if settled { break }
+        }
+        let markdowns = await convertExtract(documents: documents)
+        await MainActor.run { self.tearDown() }
+        return markdowns
+    }
+
+    @MainActor private func tearDown() {
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.navigationDelegate = nil
+        webView.stopLoading()
     }
 
     @MainActor private func isSettled() -> Bool {
@@ -414,9 +621,9 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScrip
 
     // MARK: Readability
 
-    /// The in-page extraction: clone the DOM (BPC's unhides stay intact on
-    /// the original), run Readability, and post the JSON back in one string
-    /// — evaluateJavaScript's bridging chokes on nothing that way.
+    /// The in-page extraction: clone the DOM, run Readability, and post the
+    /// JSON back in one string — evaluateJavaScript's bridging chokes on
+    /// nothing that way.
     @MainActor private func readabilityExtract(route: WebArticle.Route, sourceURL: URL?) async -> WebArticle? {
         guard Self.readabilitySource != nil else { return nil }
         // The reader-mode plan: the chrome to strip, the article roots to
@@ -645,6 +852,123 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScrip
         )
     }
 
+    // MARK: Batch conversion
+
+    /// Many documents → many markdown strings, in ONE JS call.
+    ///
+    /// A feed's entry body is HTML that never needed a navigation, and the
+    /// page fetched for a teaser is HTML the reader already has. Both are
+    /// turned into documents in memory (`DOMParser`) and walked by the
+    /// same `html-to-markdown.js` the article path uses; a page fetched for
+    /// its FULL text goes through Readability first.
+    @MainActor private func convertExtract(documents: [ConversionDocument]) async -> [String] {
+        guard Self.markdownWalkerSource != nil else {
+            return Array(repeating: "", count: documents.count)
+        }
+        let payload: [[String: String]] = documents.map { document in
+            [
+                "kind": document.kind.rawValue,
+                "html": document.html,
+                "base": document.base.absoluteString,
+                "title": document.title,
+            ]
+        }
+        guard let data = try? JSONEncoder().encode(payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return Array(repeating: "", count: documents.count)
+        }
+        let js = """
+        (function () {
+          try {
+            var DOCS = \(json);
+            var out = [];
+            for (var i = 0; i < DOCS.length; i++) {
+              var spec = DOCS[i];
+              var markdown = '';
+              try {
+                var parsedDoc = new DOMParser().parseFromString(spec.html, 'text/html');
+                // The document's own base: relative links and images must
+                // resolve against the page they came from, not against the
+                // blank page this call runs in.
+                try {
+                  if (parsedDoc.head) {
+                    var baseEl = parsedDoc.createElement('base');
+                    baseEl.setAttribute('href', spec.base || '');
+                    parsedDoc.head.insertBefore(baseEl, parsedDoc.head.firstChild);
+                  }
+                } catch (e) { }
+                if (spec.kind === 'page' && typeof Readability !== 'undefined') {
+                  var article = new Readability(parsedDoc, { charThreshold: 80 }).parse();
+                  if (article && article.content) {
+                    var contentRoot = article.content;
+                    if (typeof contentRoot === 'string') {
+                      contentRoot = new DOMParser().parseFromString(contentRoot, 'text/html');
+                    }
+                    contentRoot = contentRoot.documentElement || contentRoot.body || contentRoot;
+                    if (typeof __snArticleToMarkdown === 'function') {
+                      markdown = __snArticleToMarkdown(contentRoot, spec.base || '', article.title || '') || '';
+                    }
+                  }
+                }
+                if (!markdown) {
+                  // The body as it stands — the fallback when a page could
+                  // not be read as an article.
+                  var root = parsedDoc.body || parsedDoc.documentElement;
+                  if (root && typeof __snArticleToMarkdown === 'function') {
+                    markdown = __snArticleToMarkdown(root, spec.base || '', spec.title || '') || '';
+                  }
+                }
+              } catch (e) {
+                markdown = '';
+              }
+              out.push(markdown);
+            }
+            return JSON.stringify(out);
+          } catch (e) {
+            return JSON.stringify([]);
+          }
+        })()
+        """
+        enum EvalOutcome {
+            case value(Any?, Error?)
+            case timedOut
+        }
+        final class OnceClaim: @unchecked Sendable {
+            private let lock = NSLock()
+            private var claimed = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if claimed { return false }
+                claimed = true
+                return true
+            }
+        }
+        let outcome: EvalOutcome = await withCheckedContinuation { continuation in
+            let claim = OnceClaim()
+            self.webView.evaluateJavaScript(js) { result, error in
+                guard claim.claim() else { return }
+                continuation.resume(returning: .value(result, error))
+            }
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: UInt64(WebArticleService.extractionTimeout * 1_000_000_000))
+                guard claim.claim() else { return }
+                continuation.resume(returning: .timedOut)
+            }
+        }
+        guard case .value(let raw, let error) = outcome else {
+            Log.shared.info("WebArticle: batch conversion hit the \(Int(WebArticleService.extractionTimeout))s bound")
+            return Array(repeating: "", count: documents.count)
+        }
+        guard error == nil, let text = raw as? String,
+              let data = text.data(using: .utf8),
+              let markdowns = try? JSONDecoder().decode([String].self, from: data) else {
+            Log.shared.info("WebArticle: batch conversion failed\(error.map { ": \($0.localizedDescription)" } ?? "")")
+            return Array(repeating: "", count: documents.count)
+        }
+        return markdowns
+    }
+
     private struct ExtractedArticle: Codable {
         let ok: Bool
         var title: String?
@@ -701,71 +1025,6 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate, WKScrip
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        // A JS reload (BPC's refreshCurrentTab) can abort the provisional
-        // load mid-flight; treat it as activity, not terminal.
         lastActivity = Date()
-    }
-
-    // MARK: GM.xmlHttpRequest bridge (main thread)
-
-    // In-flight bridge requests keep the settle window open: BPC's archive
-    // fetches happen after first paint, and yanking the page out from
-    // under them is why a naive "didFinish + sleep" lost articles.
-    func userContentController(
-        _ userContentController: WKUserContentController,
-        didReceive message: WKScriptMessage
-    ) {
-        lastActivity = Date()
-        guard message.name == "bpcFetch",
-              let body = message.body as? [String: Any],
-              let id = body["id"] as? String,
-              let urlString = body["url"] as? String,
-              let url = URL(string: urlString),
-              url.scheme == "http" || url.scheme == "https" else {
-            return
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = (body["method"] as? String ?? "GET").uppercased()
-        request.timeoutInterval = 15
-        for (name, value) in (body["headers"] as? [String: String]) ?? [:] {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-        if let data = body["data"] as? String, !data.isEmpty {
-            request.httpBody = Data(data.utf8)
-        }
-        // Cookie-less ephemeral session — GM semantics: the page's cookie
-        // jar is NOT attached to cross-origin xhr unless the script set
-        // the header itself (which we honored above).
-        let session = URLSession(configuration: .ephemeral)
-        let pass = self
-        let capturedID = id
-        session.dataTask(with: request) { data, response, _ in
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            // 4 MB cap: archive pages and API payloads, never media.
-            let capped = data.flatMap { $0.count <= 4 * 1024 * 1024 ? $0 : nil }
-            let text = capped.map { String(decoding: $0, as: UTF8.self) } ?? ""
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    pass.deliverBridgeCallback(id: capturedID, ok: capped != nil, status: status, text: text)
-                }
-            }
-        }.resume()
-    }
-
-    /// Delivers one GM.xmlHttpRequest answer into the page. MainActor by
-    /// declaration AND by arrival (DispatchQueue.main) — the assumeIsolated
-    /// hop above reconciles the two for the compiler no matter how the SDK
-    /// annotates WKScriptMessageHandler and WKWebView.
-    @MainActor private func deliverBridgeCallback(id: String, ok: Bool, status: Int, text: String) {
-        webView.evaluateJavaScript(Self.bridgeCallbackJS(id: id, ok: ok, status: status, text: text)) { _, _ in }
-    }
-
-    /// JSON-escapes every argument — the response text is arbitrary HTML
-    /// and must never be interpolated raw into the JS call.
-    private static func bridgeCallbackJS(id: String, ok: Bool, status: Int, text: String) -> String {
-        func js(_ value: String) -> String {
-            String(data: (try? JSONEncoder().encode(value)) ?? Data("".utf8), encoding: .utf8) ?? "\"\""
-        }
-        return "window.__bpcCb && window.__bpcCb(\(js(id)), \(ok), \(status), \(js(text)))"
     }
 }

@@ -92,7 +92,12 @@
         if (!href) return null;
         var trimmed = collapse(href).replace(/\s/g, '');
         if (/^(data|javascript|mailto|tel|file|blob):/i.test(trimmed)) return null;
-        if (!/^(https?:\/\/|\/|#)/i.test(trimmed)) return null;
+        // A target that names a SCHEME is only allowed to be http(s).
+        // Anything else is a relative path ("story", "../a/b"), and the
+        // URL constructor resolves it against the page's own address —
+        // feeds are full of those, and dropping them to plain text threw
+        // away the entry's links.
+        if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) return null;
         if (!baseURI) return null;
         try {
             var url = new URL(trimmed, baseURI);

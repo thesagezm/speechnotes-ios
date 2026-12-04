@@ -313,24 +313,19 @@ final class ImportService {
 
     // MARK: - Web pages
 
-    /// Caps for the legacy tag-strip fallback below: 3 MB of HTML (a page
-    /// beyond this is an app shell or a download link, not an article) and
-    /// 200k characters of extracted text.
-    private static let maxWebPageBytes = 3 * 1024 * 1024
-    private static let maxWebPageTextChars = 200_000
-
-    /// A shared website → article note. The real pipeline is
-    /// `WebArticleService` (fetch → Readability → Bypass Paywalls Clean pass
-    /// for walled pages → rendered fallback); this keeps the old plain
-    /// tag-strip as the final fallback so the share never silently
-    /// vanishes, and the caller saves the bare URL when even that fails.
+    /// A shared website → article note. The pipeline is `WebArticleService`
+    /// (fetch → Readability → rendered fallback, and a FEED parsed as a
+    /// feed); there is no tag-stripping fallback any more — the old regex
+    /// stripper saved the page's navigation labels and footer as if they
+    /// were the article, which is the "bad format" the device report named.
+    /// When the pipeline finds nothing, the caller saves the bare URL.
     static func websiteText(from url: URL) async -> String? {
         guard url.scheme == "http" || url.scheme == "https" else { return nil }
         if let article = await WebArticleService.shared.article(from: url) {
             Log.shared.info("ImportService: article via \(article.route.rawValue) pass — \(url.absoluteString)")
             return formattedWebNote(from: article)
         }
-        return await legacyWebsiteText(from: url)
+        return nil
     }
 
     /// The note body a web article becomes: title as the first line (notes
@@ -345,70 +340,13 @@ final class ImportService {
             header += "\n" + attribution.joined(separator: " · ")
         }
         var lines = [header, "", article.text]
+        if article.paywalled {
+            lines.append(contentsOf: ["", "> This article looks paywalled — only what was public was captured."])
+        }
         if let scheme = article.sourceURL.scheme, scheme == "http" || scheme == "https" {
             lines.append(contentsOf: ["", "Source: \(article.sourceURL.absoluteString)"])
         }
         return lines.joined(separator: "\n")
-    }
-
-    /// The pre-Readability website importer, verbatim in behavior: bounded
-    /// fetch, script/style bodies dropped, tags stripped, entities decoded.
-    /// Reached when the article pipeline returned nothing (NotesListView's
-    /// last fallback before "saved the link") — a non-article page
-    /// Readability rejects can still leave useful text. Internal: the notes
-    /// list wraps its result back into a WebArticle so the note shape is
-    /// identical to a pipeline import.
-    static func legacyWebsiteText(from url: URL) async -> String? {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
-            Log.shared.error("ImportService: web fetch failed for \(url.absoluteString)")
-            return nil
-        }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            Log.shared.error("ImportService: web fetch bad status for \(url.absoluteString)")
-            return nil
-        }
-        guard data.count <= maxWebPageBytes else {
-            Log.shared.error("ImportService: web page too large (\(data.count) bytes) — \(url.absoluteString)")
-            return nil
-        }
-        guard let html = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1) else { return nil }
-        // Script/style/noscript bodies are never article text; comments and
-        // tags go next; entities decode last (XhtmlText's lenient decoder).
-        var working = html
-        for pattern in ["(?is)<(script|style|noscript|svg|head)\\b[^>]*>.*?</\\1\\s*>",
-                        "(?s)<!--.*?-->"] {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                working = regex.stringByReplacingMatches(
-                    in: working,
-                    range: NSRange(working.startIndex..., in: working),
-                    withTemplate: " ")
-            }
-        }
-        if let tagRegex = try? NSRegularExpression(pattern: "<[^>]{0,400}>") {
-            working = tagRegex.stringByReplacingMatches(
-                in: working,
-                range: NSRange(working.startIndex..., in: working),
-                withTemplate: "\n")
-        }
-        let text = XhtmlText.decodingEntitiesLeniently(working)
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
-        let trimmed = String(text.prefix(maxWebPageTextChars))
-        guard trimmed.trimmingCharacters(in: .whitespacesAndNewlines).count > 40 else {
-            // Less than a sentence of extractable text: a JS app shell. The
-            // bare URL in the note is worth more than 40 characters of nav
-            // labels pretending to be an article.
-            Log.shared.error("ImportService: web page had no extractable text — \(url.absoluteString)")
-            return nil
-        }
-        Log.shared.info("ImportService: web page imported via legacy stripper (\(trimmed.utf16.count) chars) — \(url.absoluteString)")
-        return trimmed
     }
 
     // MARK: - Clipboard

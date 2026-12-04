@@ -2,9 +2,11 @@ import SwiftUI
 import SpeechLogic
 
 /// Appearance settings. 2026-11-19 cleanup: the Bypass Paywalls and Image
-/// caching toggles are gone (bypass always runs on web import, images cache
-/// automatically — neither earned a switch), Keep Screen On moved here from
-/// the Settings tab root, and the per-section footer essays are gone.
+/// caching toggles are gone (the bypass itself is gone too — it never
+/// produced a usable result and cost a second webview pass on every
+/// import; images cache automatically at import time), Keep Screen On moved
+/// here from the Settings tab root, and the per-section footer essays are
+/// gone.
 struct AppearanceSettingsView: View {
     @EnvironmentObject private var theme: AppTheme
     @AppStorage("renderMarkdown") private var renderMarkdown = false
