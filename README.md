@@ -19,8 +19,8 @@ one Models list by size); Ogg/Opus audiobooks finally show their embedded
 artwork; and About gained a real acknowledgements screen. The v1.8.0
 headlines — transparent books readers, maths that renders AND speaks,
 Pomodoro, Keep Screen On, BookDrop over any LAN (hotspot transfers, stable
-port), web-article import with a paywall-bypass pass and the Share
-Extension (`Docs/WEB-ARTICLE-IMPORT.md`), Joplin round-trip (JEX + E2EE),
+port), web-article import (feeds as one note, images cached at import) and
+the Share Extension (`Docs/WEB-ARTICLE-IMPORT.md`), Joplin round-trip (JEX + E2EE),
 mobi/azw, scanned-PDF OCR and m4b chapter audiobooks — are all still here.
 Pick an engine in Speech Settings, download
 its model once, and notes are spoken fully offline (airplane-mode tested):
@@ -66,10 +66,16 @@ Work in progress — not a release yet; this is the device-test build.
 - **Decks show their first slide on the shelf.** A PowerPoint deck used to
   wear the same generic "SLIDES" tile as every other deck; it now shows
   its own first slide, rendered by the same engine the reader uses.
-- **Web imports strip the chrome.** Nav bars, footers, sidebars and
-  comment boxes are removed before the article is chosen, and a page that
-  carries a real `<article>` is taken as-is instead of being re-scored. A
-  paywalled page imports the full story rather than the teaser.
+- **Web imports strip the chrome, keep the pictures, and know a feed when
+  they see one.** Nav bars, footers, sidebars and comment boxes are removed
+  before the article is chosen, and a page that carries a real `<article>`
+  is taken as-is instead of being re-scored. An **RSS/Atom/JSON feed
+  imports as ONE note** — the feed's title, then every entry with its own
+  title, date and body (a feed that carries only summaries still gets the
+  full article text). The article's **images are downloaded at import
+  time**, with the article's own referer, so the note shows its pictures
+  instead of a row of broken placeholders. A page that looks paywalled now
+  SAYS so in the note rather than pretending the teaser is the article.
 
 ## What's new in v1.8.2
 
@@ -180,7 +186,9 @@ Feature tour:
   `speechnotes://import?text=…` links, and clipboard; iCloud-aware with
   encoding fallbacks (UTF-8/16/32, latin-1). Web articles import with the
   page's chrome stripped and a real `<article>` preferred over a scored
-  guess (`Docs/WEB-ARTICLE-IMPORT.md`).
+  guess; a **feed URL imports as one note** with every entry; the article's
+  **images are cached at import time** so they render offline
+  (`Docs/WEB-ARTICLE-IMPORT.md`).
 - **Export** — WAV audio of any note via the Share Sheet; share note text too.
 - **Storage** (Settings → Storage) — browsable gallery of every cached image
   (attached AND web-downloaded, tap to zoom, share/delete), exported audio

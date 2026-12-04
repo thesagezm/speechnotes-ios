@@ -15,7 +15,9 @@ public enum PaywallHeuristics {
     public struct Inspection: Equatable {
 
         /// True when at least one signal fired — treat the page's own text
-        /// as paywalled/truncated and prefer the bypass pass's result.
+        /// as paywalled/truncated. This is a DIAGNOSTIC since the bypass
+        /// pass was removed (2026-12-04): the import says in the note that
+        /// only the public part was captured.
         public let paywalled: Bool
 
         /// Which signals fired ("" for none) — surfaced in the import log.
@@ -115,6 +117,14 @@ public enum PaywallHeuristics {
     }
 
     /// Whether the BYPASS pass's result should replace the DIRECT pass's.
+    ///
+    /// **NOT CALLED ANY MORE.** The bypass pass was removed on 2026-12-04
+    /// (it never produced a usable result and cost a second full webview
+    /// pass on every import), so nothing arbitrates between two passes any
+    /// more. The rule is kept here, with its tests, as the record of what
+    /// the comparison USED to decide — so the next person who wants to
+    /// wire a bypass back up reads the rule first instead of inventing
+    /// one. The diagnostic above (`inspect`) is what the import uses now.
     ///
     /// The plain rule is "the bypass must be CLEARLY longer" — on a clean
     /// page the two passes extract the same article, and a tie means the

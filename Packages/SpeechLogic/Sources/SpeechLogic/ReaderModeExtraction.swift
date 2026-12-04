@@ -123,9 +123,9 @@ public enum ReaderModeExtraction {
     /// The plan for a page whose HTML is already known.
     ///
     /// The page-side script recomputes the same decision against the LIVE
-    /// DOM (the bypass pass's DOM is not the fetched one — BPC may have
-    /// reloaded the page or restored an archive copy), so this is the
-    /// import LOG's answer and the shape the tests pin.
+    /// DOM (a RENDERED page's DOM is not the fetched one — the page's own
+    /// JS may have replaced it), so this is the import LOG's answer and
+    /// the shape the tests pin.
     public static func plan(forHTML html: String) -> Plan {
         Plan(
             stripSelectors: chromeSelectors,
