@@ -339,19 +339,21 @@ final class WebArticleService {
         var index = 0
         while index < urls.count {
             let chunk = Array(urls[index..<min(index + Self.pageFetchConcurrency, urls.count)])
-            let pages = await withTaskGroup(of: (Int, String?).self, returning: [(Int, String?)].self) { group in
+            // Each child task answers with its OFFSET as well as its page,
+            // because a task group hands results back in completion order,
+            // not submission order — the offset is what puts the pages back
+            // in the order the feed listed them. The index is dropped HERE,
+            // inside the group's closure, so the group itself answers in the
+            // shape its caller wants: `[String?]`, one slot per URL.
+            let pages = await withTaskGroup(of: (Int, String?).self, returning: [String?].self) { group in
                 for (offset, url) in chunk.enumerated() {
                     group.addTask { (offset, await self.fetchPageHTML(url)) }
                 }
                 var results: [(Int, String?)] = []
                 for await result in group { results.append(result) }
-                // The group's `returning:` type is [(Int, String?)] — the
-                // index rides along so the pages can be put back in the
-                // order the feed listed them. A bare `.map { $0.1 }` would
-                // drop the index and no longer match that type; and
-                // `.map(\.1)` cannot be used at all, because a Swift key
-                // path cannot index a tuple's elements.
-                return results.sorted { $0.0 < $1.0 }.map { ($0.0, $0.1) }
+                // `.map { $0.1 }`, not `.map(\.1)` — a Swift key path cannot
+                // index a tuple's elements.
+                return results.sorted { $0.0 < $1.0 }.map { $0.1 }
             }
             out.append(contentsOf: pages)
             index += chunk.count
