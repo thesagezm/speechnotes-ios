@@ -431,7 +431,7 @@ VERIFICATION ON THIS BOX
        swiftc -parse /src/Views/BookWebView.swift /src/Views/BookReaderView.swift \
        /src/Views/BookPDFReaderView.swift
   (-parse resolves no imports; exit code 0 = clean. It sees NONE of the
-  five Swift traps above, and nothing can be typed-checked here.)
+  five Swift traps above.)
 - node Scripts/test-html-to-markdown.js        → 58 passed
 - node Scripts/test-reader-mode-extraction.js  → 14 passed
 - The feed conversion script, outside a device (syntax only):
