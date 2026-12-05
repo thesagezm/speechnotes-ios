@@ -431,7 +431,7 @@ VERIFICATION ON THIS BOX
        swiftc -parse /src/Views/BookWebView.swift /src/Views/BookReaderView.swift \
        /src/Views/BookPDFReaderView.swift
   (-parse resolves no imports; exit code 0 = clean. It sees NONE of the
-  five traps above.)
+  five Swift traps above, and nothing can be typed-checked here.)
 - node Scripts/test-html-to-markdown.js        → 58 passed
 - node Scripts/test-reader-mode-extraction.js  → 14 passed
 - The feed conversion script, outside a device (syntax only):
@@ -453,18 +453,16 @@ THE FINISH LINE
        gh api repos/thesagezm/speechnotes-ios/actions/runs/<id>/artifacts \
          --jq '.artifacts[].name'
        gh run download <id> -n SpeechnotesIOS -D dist/run-<id>
-     → verify the IPA (this printed
+     → verify the IPA. The Python lines are flush left ON PURPOSE — an
+       indented -c program fails with IndentationError — so copy them as
+       they are. It printed, for the build of record:
        `com.speechnotes.ios 1.8.3 49 18.0 Payload/Speechnotes.app/Info.plist`
-       for the build of record):
-       python3 -I -c "
-       import plistlib, sys, zipfile
-       z = zipfile.ZipFile(sys.argv[1])
-       n = [x for x in z.namelist() if x.endswith('.app/Info.plist')]
-       assert len(n) == 1, n
-       p = plistlib.loads(z.read(n[0]))
-       print(p['CFBundleIdentifier'], p['CFBundleShortVersionString'],
-             p['CFBundleVersion'], p['MinimumOSVersion'], n[0])" \
-         dist/run-<id>/SpeechnotesIOS.ipa
+python3 -I -c "import plistlib, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+n = [x for x in z.namelist() if x.endswith('.app/Info.plist')]
+assert len(n) == 1, n
+p = plistlib.loads(z.read(n[0]))
+print(p['CFBundleIdentifier'], p['CFBundleShortVersionString'], p['CFBundleVersion'], p['MinimumOSVersion'], n[0])" dist/run-<id>/SpeechnotesIOS.ipa
   6. The final PROGRESS_LOG commit: the run id and the artifact path.
   7. Report to the user: the IPA path, the run id, what changed, and the
      device-test list below.
