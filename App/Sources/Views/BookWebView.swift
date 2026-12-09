@@ -571,7 +571,14 @@ struct BookWebView: UIViewRepresentable {
         /// WebKit's own callout was suppressed in the page (the script calls
         /// `preventDefault` on the `contextmenu` event when there is a live
         /// selection), so the native menu is the ONLY menu on screen — which
-        /// is why it has to carry Copy itself.
+        /// is why it has to carry Copy itself. The page has a second trigger
+        /// (its own press detector, for a WebKit that does not dispatch
+        /// `contextmenu` for a text press): a report that comes from it
+        /// could not suppress anything, and this presentation then lands on
+        /// top of WebKit's callout. Same menu, either way.
+        ///
+        /// The rect rides in the TOP window's viewport — a frame placed
+        /// itself before reporting (see `selectionScript`).
         ///
         /// The message is unpacked HERE, on the callback's own thread, into
         /// a Sendable payload: the `WKScriptMessage` itself is not
@@ -610,11 +617,14 @@ struct BookWebView: UIViewRepresentable {
 
         /// Presents the native menu over the selection.
         ///
-        /// The page reports a VIEWPORT-relative rect; the webview's scroll
-        /// view holds CONTENT coordinates, so the rect is moved by the
-        /// scroll offset and the safe-area inset before it is converted into
-        /// the webview's own space (the anchor the interaction lives on
-        /// covers the webview, so its coordinates are the webview's).
+        /// The page reports a rect in the TOP window's viewport, in CSS
+        /// pixels; the webview's scroll view holds CONTENT coordinates in
+        /// points, so the rect is scaled by the scroll view's zoom, moved by
+        /// the scroll offset and the safe-area inset, and converted into the
+        /// webview's own space (the anchor the interaction lives on covers
+        /// the webview, so its coordinates are the webview's). The zoom is 1
+        /// on every shell (each opens at initial-scale=1) — it is here so a
+        /// pinch does not send the arrow to the wrong end of the page.
         ///
         /// The menu is raised through a `UIEditMenuConfiguration` — the
         /// interaction has no `presentMenu(at:)`; `presentEditMenu(with:)`
@@ -624,12 +634,19 @@ struct BookWebView: UIViewRepresentable {
             guard let webView else { return }
             let scrollView = webView.scrollView
             let inset = scrollView.adjustedContentInset
+            let zoom = scrollView.zoomScale
+            let scaled = CGRect(
+                x: rect.minX * zoom,
+                y: rect.minY * zoom,
+                width: rect.width * zoom,
+                height: rect.height * zoom
+            )
             let contentPoint = CGPoint(
-                x: rect.minX + scrollView.contentOffset.x + inset.left,
-                y: rect.minY + scrollView.contentOffset.y + inset.top
+                x: scaled.minX + scrollView.contentOffset.x + inset.left,
+                y: scaled.minY + scrollView.contentOffset.y + inset.top
             )
             let origin = scrollView.convert(contentPoint, to: webView)
-            let targetRect = CGRect(origin: origin, size: rect.size)
+            let targetRect = CGRect(origin: origin, size: scaled.size)
             menuTargetRect = targetRect
             let configuration = UIEditMenuConfiguration(
                 identifier: nil,
@@ -1196,7 +1213,19 @@ extension BookWebView {
     /// false`) because the epub.js and foliate readers render the book
     /// inside an IFRAME — a top-frame-only script would never see the
     /// selection at all. No vendored shell is touched: the script rides
-    /// beside them, so all three pipelines get the feature at once.
+    /// beside them, so all three pipelines get the feature at once. The
+    /// script has its own harness — `Scripts/test-book-selection-script.js`
+    /// extracts it from this literal, so a change here is a change there.
+    ///
+    /// WHERE the menu goes is the script's other half. A frame reports a
+    /// rect in ITS OWN viewport and the menu is anchored in the webview, so
+    /// every frame places itself in the top window's viewport before it
+    /// reports: through its `frameElement` chain when the parent's DOM is
+    /// reachable (both shells' frames are), otherwise by asking the parent.
+    /// The top window used to carry no responder at all, so a section's
+    /// request was answered by nobody and its menu went up at the top of
+    /// the page — in every format that renders in a shell. The script says
+    /// how each frame is placed now.
     ///
     /// WebKit's own callout is suppressed ONLY when there is a live text
     /// selection: the native menu replaces it (and carries Copy itself, so
@@ -1215,6 +1244,21 @@ extension BookWebView {
 
       var CHANNEL = 'snsel';
 
+      // How long a frame whose parent is out of reach waits for the relay
+      // before it reports anyway, at a zero offset.
+      var RELAY_TIMEOUT_MS = 150;
+      var MAX_FRAME_DEPTH = 32;
+      // The press detector, further down.
+      var PRESS_MS = 450;
+      var PRESS_SLOP_PX = 12;
+      var PRESS_SETTLE_STEPS = [0, 50, 120, 220, 360];
+      var PRESS_IGNORED_TAGS = {
+        A: 1, IMG: 1, SVG: 1, VIDEO: 1, AUDIO: 1, INPUT: 1, TEXTAREA: 1, BUTTON: 1
+      };
+      // Two triggers can see one selection (the contextmenu event and the
+      // press detector): it is reported once.
+      var DUPLICATE_WINDOW_MS = 400;
+
       function postToNative(payload) {
         try {
           if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[CHANNEL]) {
@@ -1223,62 +1267,172 @@ extension BookWebView {
         } catch (e) {}
       }
 
-      // --- the frame offset --------------------------------------------------
-      // A selection inside the epub.js / foliate IFRAME reports a rect that
-      // is relative to the IFRAME's viewport, while the native menu is
-      // anchored in the webview. The frame cannot work the offset out
-      // itself — the shell and the book's own pages are different hosts of
-      // the same custom scheme, so the frame is CROSS-ORIGIN and cannot
-      // reach its parent's DOM. The parent CAN see the iframe element, so
-      // the frame asks and the parent answers.
-      var frameOffset = null;
-      var frameOffsetAsked = false;
+      // --- where this frame sits in the top window ---------------------------
+      // The native menu is anchored in the webview, so a rect the page
+      // reports is no use until it is expressed in the TOP window's
+      // viewport. The same script runs in every frame, and each frame finds
+      // its place by the first of three ways that works:
+      //
+      //  1. the SAME-ORIGIN chain, through window.frameElement. It is null
+      //     in a cross-origin frame and in the top window; anywhere else it
+      //     is the iframe element itself, even when that element sits
+      //     inside an open shadow root — as foliate's section iframes do
+      //     (paginator.js: an iframe in the paginator's shadow root, inside
+      //     the view's). foliate's frames are srcdoc / blob with
+      //     sandbox="allow-same-origin allow-scripts", and the epub.js shell
+      //     scripts its section frames directly (reader.js attachGestures),
+      //     so BOTH shells' frames answer here — synchronously, with no
+      //     message at all.
+      //  2. the RELAY: a cross-origin frame asks its parent, the parent
+      //     finds the iframe by window identity and answers with the frame's
+      //     map. The responder is installed in EVERY window, the top one
+      //     included. It used to be installed only in a window that HAS a
+      //     parent — but both shells are the top document and their section
+      //     frames are its direct children, so no section's request was
+      //     ever answered and every menu went up at a zero offset, the top
+      //     of the page. The lookup walks OPEN shadow roots for the frame
+      //     that is both cross-origin and nested in one.
+      //  3. nothing answers: the frame still reports, at a zero offset, once
+      //     the timeout is up. A menu in the wrong place beats no menu.
+      //
+      // A "map" is the step from one window's viewport into the top
+      // window's: top.x = map.x + rect.x * map.sx. It carries a scale
+      // because an iframe can be transformed (fixed-layout epubs scale
+      // theirs), and it starts inside the iframe's border, because that is
+      // where the frame's viewport starts.
+      function identityMap() { return { x: 0, y: 0, sx: 1, sy: 1 }; }
+
+      // The map from a frame's viewport into its PARENT's: the iframe's box.
+      function frameMap(element) {
+        var r = element.getBoundingClientRect();
+        var sx = element.offsetWidth > 0 ? r.width / element.offsetWidth : 1;
+        var sy = element.offsetHeight > 0 ? r.height / element.offsetHeight : 1;
+        return {
+          x: r.left + element.clientLeft * sx,
+          y: r.top + element.clientTop * sy,
+          sx: sx,
+          sy: sy
+        };
+      }
+
+      // `outer` after `inner`: first inner (into the parent), then outer
+      // (that parent into the top window).
+      function composeMaps(outer, inner) {
+        return {
+          x: outer.x + inner.x * outer.sx,
+          y: outer.y + inner.y * outer.sy,
+          sx: inner.sx * outer.sx,
+          sy: inner.sy * outer.sy
+        };
+      }
+
+      // Way 1. Every step up must be reachable: one cross-origin boundary
+      // anywhere and the chain is no use.
+      function chainedMap() {
+        var steps = [];
+        var win = window;
+        var parent = null;
+        for (var depth = 0; depth < MAX_FRAME_DEPTH; depth++) {
+          parent = win.parent;
+          if (!parent || parent === win) { break; }
+          var element = null;
+          try { element = win.frameElement; } catch (e) { element = null; }
+          if (!element) { return null; }
+          steps.push(frameMap(element));
+          win = parent;
+        }
+        if (!parent || parent !== win) { return null; }
+        // Collected going up, so they are composed top-down: the outermost
+        // step first.
+        var map = identityMap();
+        for (var i = steps.length - 1; i >= 0; i--) {
+          map = composeMaps(map, steps[i]);
+        }
+        return map;
+      }
+
+      // A frame asks its parent for its own map (way 2). One request is in
+      // flight per window; every caller waiting on it is answered together.
+      var relayWaiters = [];
+      var relayInFlight = false;
+
+      function settleRelay(map) {
+        relayInFlight = false;
+        var waiters = relayWaiters;
+        relayWaiters = [];
+        for (var i = 0; i < waiters.length; i++) { waiters[i](map); }
+      }
+
+      // This window's own map, handed to `done` — at once when the chain
+      // works, after the round trip when it does not.
+      function ownMap(done) {
+        var chained = chainedMap();
+        if (chained) { done(chained); return; }
+        relayWaiters.push(done);
+        if (relayInFlight) { return; }
+        relayInFlight = true;
+        try { window.parent.postMessage({ snSel: 'frame-request' }, '*'); } catch (e) {}
+        setTimeout(function () {
+          if (relayInFlight) { settleRelay(identityMap()); }
+        }, RELAY_TIMEOUT_MS);
+      }
 
       window.addEventListener('message', function (event) {
         var data = event.data;
-        if (!data || data.snSel !== 'frame-reply') { return; }
-        frameOffset = { x: data.x || 0, y: data.y || 0 };
+        if (!data || typeof data !== 'object') { return; }
+        if (data.snSel === 'frame-reply') {
+          // Only our own parent may place us, and only while we asked.
+          if (!relayInFlight || event.source !== window.parent) { return; }
+          var sx = Number(data.sx);
+          var sy = Number(data.sy);
+          settleRelay({
+            x: Number(data.x) || 0,
+            y: Number(data.y) || 0,
+            sx: sx > 0 ? sx : 1,
+            sy: sy > 0 ? sy : 1
+          });
+        } else if (data.snSel === 'frame-request') {
+          answerFrameRequest(event.source);
+        }
       });
 
-      if (window.parent && window.parent !== window) {
-        window.addEventListener('message', function (event) {
-          var data = event.data;
-          if (!data || data.snSel !== 'frame-request') { return; }
-          var source = event.source;
-          if (!source) { return; }
-          var frames = document.querySelectorAll('iframe');
-          for (var i = 0; i < frames.length; i++) {
-            // Identity only — no cross-origin property access.
-            if (frames[i].contentWindow === source) {
-              var r = frames[i].getBoundingClientRect();
-              try {
-                source.postMessage({ snSel: 'frame-reply', x: r.left, y: r.top }, '*');
-              } catch (e) {}
-              return;
-            }
+      // The iframe whose window is `source`, anywhere under `root` — its
+      // light DOM first, then every OPEN shadow root beneath it. Closed
+      // roots read as null and stay closed.
+      function findFrameIn(root, source) {
+        var frames = root.querySelectorAll('iframe');
+        for (var i = 0; i < frames.length; i++) {
+          // Identity only — no cross-origin property access.
+          if (frames[i].contentWindow === source) { return frames[i]; }
+        }
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) {
+          var shadow = all[j].shadowRoot;
+          if (shadow) {
+            var hit = findFrameIn(shadow, source);
+            if (hit) { return hit; }
           }
-        });
+        }
+        return null;
       }
 
-      function report(payload) {
-        if (window.parent && window.parent !== window) {
-          if (!frameOffsetAsked) {
-            frameOffsetAsked = true;
-            try { window.parent.postMessage({ snSel: 'frame-request' }, '*'); } catch (e) {}
-          }
-          // The parent answers in a turn of the event loop; if it does not
-          // (a frame the shell does not own), post anyway with a zero
-          // offset — a menu in the wrong place beats no menu.
-          setTimeout(function () {
-            if (frameOffset) {
-              payload.rect.x += frameOffset.x;
-              payload.rect.y += frameOffset.y;
-            }
-            postToNative(payload);
-          }, 25);
-          return;
-        }
-        postToNative(payload);
+      // The responder. Installed in every window, so a shell that is the
+      // top document answers its own sections.
+      function answerFrameRequest(source) {
+        if (!source) { return; }
+        var element = null;
+        // A same-origin child hands over its own element, shadow roots and
+        // all. A cross-origin one reads as null, and identity has to do.
+        try { element = source.frameElement; } catch (e) { element = null; }
+        if (!element) { element = findFrameIn(document, source); }
+        if (!element) { return; }
+        ownMap(function (own) {
+          var map = composeMaps(own, frameMap(element));
+          try {
+            source.postMessage(
+              { snSel: 'frame-reply', x: map.x, y: map.y, sx: map.sx, sy: map.sy }, '*');
+          } catch (e) {}
+        });
       }
 
       // --- the block ----------------------------------------------------------
@@ -1299,24 +1453,60 @@ extension BookWebView {
         return null;
       }
 
-      function insideLink(node) {
+      function elementOf(node) {
         var n = node;
-        while (n && n.nodeType === 1) {
+        // A selection's containers and an event's target can be text nodes.
+        while (n && n.nodeType === 3) { n = n.parentNode; }
+        return n && n.nodeType === 1 ? n : null;
+      }
+
+      function insideLink(node) {
+        var n = elementOf(node);
+        while (n) {
           if (n.tagName && n.tagName.toLowerCase() === 'a') { return true; }
           n = n.parentNode;
         }
         return false;
       }
 
-      document.addEventListener('contextmenu', function (event) {
+      // A name for the current selection — its text and where it sits — so
+      // two triggers can tell one selection from two.
+      function selectionKey() {
+        var sel = liveSelection();
+        if (!sel) { return ''; }
+        var rect = sel.getRangeAt(0).getBoundingClientRect();
+        return String(sel) + '|' + Math.round(rect.left) + ',' + Math.round(rect.top);
+      }
+
+      function liveSelection() {
         var sel = window.getSelection ? window.getSelection() : null;
-        if (!sel || sel.isCollapsed || sel.rangeCount === 0) { return; }
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) { return null; }
         var text = String(sel);
-        if (!text || !text.trim()) { return; }
+        if (!text || !text.trim()) { return null; }
+        return sel;
+      }
+
+      var lastReportedKey = '';
+      var lastReportedAt = 0;
+
+      // Reports the live selection. `skipKey` names a selection to leave
+      // alone — the one that already existed when the press began (the
+      // press detector below). Returns whether the selection is ours to
+      // answer for — also when the other trigger reported it a moment ago.
+      function reportSelection(skipKey) {
+        var sel = liveSelection();
+        if (!sel) { return false; }
         var range = sel.getRangeAt(0);
         // A link's own menu (open in Safari, copy link) must survive.
-        if (insideLink(range.startContainer)) { return; }
-        event.preventDefault();
+        if (insideLink(range.startContainer)) { return false; }
+        var text = String(sel);
+        var rect = range.getBoundingClientRect();
+        var key = text + '|' + Math.round(rect.left) + ',' + Math.round(rect.top);
+        if (skipKey && key === skipKey) { return false; }
+        var now = Date.now();
+        if (key === lastReportedKey && now - lastReportedAt < DUPLICATE_WINDOW_MS) { return true; }
+        lastReportedKey = key;
+        lastReportedAt = now;
 
         var block = blockOf(range.startContainer);
         var blockText = '';
@@ -1332,14 +1522,123 @@ extension BookWebView {
             blockOffset = 0;
           }
         }
-        var rect = range.getBoundingClientRect();
-        report({
-          selectedText: text,
-          blockText: blockText,
-          blockOffset: blockOffset,
-          rect: { x: rect.left, y: rect.top, w: rect.width, h: rect.height }
+        ownMap(function (map) {
+          postToNative({
+            selectedText: text,
+            blockText: blockText,
+            blockOffset: blockOffset,
+            rect: {
+              x: map.x + rect.left * map.sx,
+              y: map.y + rect.top * map.sy,
+              w: rect.width * map.sx,
+              h: rect.height * map.sy
+            }
+          });
         });
+        return true;
+      }
+
+      // Looks again for a selection over the next few ticks. Two cases need
+      // it: a contextmenu event that arrives BEFORE the long press has made
+      // its selection, and the press detector, which fires before the
+      // system's own long press does.
+      var watchTimer = null;
+
+      function watchForSelection(skipKey) {
+        if (watchTimer) { clearTimeout(watchTimer); }
+        var steps = PRESS_SETTLE_STEPS.slice();
+        (function step() {
+          if (!steps.length) { watchTimer = null; return; }
+          watchTimer = setTimeout(function () {
+            watchTimer = null;
+            if (reportSelection(skipKey)) { return; }
+            step();
+          }, steps.shift());
+        })();
+      }
+
+      // --- trigger 1: the contextmenu event ----------------------------------
+      // WebKit dispatches it for a long press, and preventDefault() is what
+      // keeps its own callout off the screen — so the native menu is the
+      // only one, which is why that menu carries Copy.
+      document.addEventListener('contextmenu', function (event) {
+        // The press landed on a link: its menu survives, whatever is
+        // selected elsewhere on the page.
+        if (insideLink(event.target)) { return; }
+        if (reportSelection('')) {
+          event.preventDefault();
+          return;
+        }
+        // No selection yet — it may be a beat behind the event.
+        watchForSelection('');
       }, true);
+
+      // --- trigger 2: the press itself ----------------------------------------
+      // Whether iOS WebKit dispatches contextmenu for a TEXT long press
+      // inside a sandboxed frame has never been watched on a device. If it
+      // does not, trigger 1 never fires and the feature is dead in every
+      // web-rendered format. So the press is watched directly: a touch held
+      // still for PRESS_MS starts the same look-again loop, and a selection
+      // that appears inside it is reported exactly as trigger 1 would have.
+      // When both triggers see the selection the duplicate window keeps it
+      // to one report.
+      //
+      // Passive listeners only: nothing here can hold a touch up, so page
+      // turns, scrolling and the shells' own gestures are untouched.
+      //
+      // Only a selection that is NEW in this press is reported: one that
+      // already existed when the finger went down is left alone, so a
+      // finger rested on a page that still carries an old selection raises
+      // nothing.
+      var press = null;
+
+      function endPress() {
+        if (press && press.timer) { clearTimeout(press.timer); }
+        press = null;
+      }
+
+      document.addEventListener('touchstart', function (event) {
+        var down = event.touches ? event.touches.length : 1;
+        endPress();
+        // Two fingers are a pinch, never a press on a word.
+        if (down > 1) { return; }
+        var t = event.changedTouches && event.changedTouches[0];
+        var target = elementOf(event.target);
+        // In or on a link, a picture, a control: its own long press. (SVG
+        // reports its tag in lower case, hence the case folding.)
+        if (!t || !target || insideLink(target)
+            || PRESS_IGNORED_TAGS[target.tagName.toUpperCase()]) { return; }
+        var p = { x: t.clientX, y: t.clientY, moved: false, timer: null, skipKey: selectionKey() };
+        press = p;
+        p.timer = setTimeout(function () {
+          p.timer = null;
+          if (press !== p || p.moved) { return; }
+          watchForSelection(p.skipKey);
+        }, PRESS_MS);
+      }, { passive: true });
+
+      document.addEventListener('touchmove', function (event) {
+        var p = press;
+        if (!p || p.moved) { return; }
+        var t = event.changedTouches && event.changedTouches[0];
+        if (!t) { return; }
+        if (Math.abs(t.clientX - p.x) > PRESS_SLOP_PX
+            || Math.abs(t.clientY - p.y) > PRESS_SLOP_PX) {
+          p.moved = true;
+          if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+        }
+      }, { passive: true });
+
+      document.addEventListener('touchend', function (event) {
+        // Every finger is up. A press that ended before PRESS_MS was a tap
+        // or a swipe; one that lasted past it has already started its watch.
+        if (!event.touches || event.touches.length === 0) { endPress(); }
+      }, { passive: true });
+
+      // touchcancel is deliberately NOT the end of a press: WebKit sends it
+      // when the system takes a touch over — at the long press itself. A
+      // cancelled scroll has already moved, and a cancelled pinch already
+      // has a second finger.
     })();
     """#
 }

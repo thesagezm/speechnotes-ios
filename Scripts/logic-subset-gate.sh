@@ -43,6 +43,7 @@ KEEP_SOURCES=(
   MarkdownSlashMenu
   MarkdownText
   SelectionOffsetMapper
+  PdfPageOffset
   SpeechSanitizer
   PaywallHeuristics
   TextHash

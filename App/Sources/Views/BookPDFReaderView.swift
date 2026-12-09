@@ -466,7 +466,18 @@ struct BookPDFReaderView: View {
                             // opening lands now.
                             applyPendingPage()
                         },
-                        onOutlineLoaded: { outlineRows = $0 }
+                        onOutlineLoaded: { outlineRows = $0 },
+                        // "Read from here": the reader selected a passage in
+                        // the PDF and picked it from the native menu the
+                        // selection raised. Only a book with chapters has
+                        // speech text to start; without any, the menu keeps
+                        // out of PDFKit's way.
+                        onReadFromHere: { selection in
+                            Task { @MainActor in
+                                await readFromHere(selection)
+                            }
+                        },
+                        canReadFromHere: hasChapters
                     )
                     if pdfLoading {
                         ProgressView()
@@ -847,6 +858,51 @@ struct BookPDFReaderView: View {
         goToPage(pendingPage)
     }
 
+    // MARK: - Read from here
+
+    /// "Read from here": the reader selected a passage in the PDF and picked
+    /// it from the native selection menu — the web reader's twin
+    /// (`BookReaderView.readFromHere`), on PDFKit's selection.
+    ///
+    /// The page the reader sees and the text the engine speaks are not the
+    /// same string here either: the engine's is rebuilt column by column and
+    /// normalised. So the selection is placed through the chapter's
+    /// page-offset sidecar and `SelectionOffsetMapper`, which says how, and
+    /// what it falls back to.
+    @MainActor
+    private func readFromHere(_ selection: SelectionOffsetMapper.PdfTextSelection) async {
+        guard let chapterIndex = chapterContaining(selection.pageIndex) else {
+            Log.shared.info("PDFReader: read-from-here — page \(selection.pageIndex + 1) is in no chapter")
+            return
+        }
+        guard let text = await BookPlaybackController.shared.chapterText(
+            for: book,
+            chapterIndex: chapterIndex
+        ), !text.isEmpty else {
+            Log.shared.info("PDFReader: read-from-here — no speech text for chapter \(chapterIndex)")
+            return
+        }
+        let offsets = await PdfSpeechText.pageOffsets(book: book, chapterIndex: chapterIndex)
+        guard let offset = SelectionOffsetMapper.speechOffset(
+            pdfSelection: selection,
+            pageOffsets: offsets,
+            speechText: text
+        ) else {
+            Log.shared.info("PDFReader: read-from-here — the selection could not be located in the chapter text")
+            return
+        }
+        Haptics.tap()
+        player.playFrom(
+            text,
+            at: offset,
+            book: SpeechPlayer.BookPlaybackRef(
+                id: book.id.uuidString,
+                title: book.title,
+                chapterIndex: chapterIndex
+            )
+        )
+    }
+
     // MARK: - Force OCR
 
     /// Turns OCR on or off for this book. The flag is per-book and persists,
@@ -939,6 +995,92 @@ fileprivate struct OutlineRow: Identifiable {
     let pageIndex: Int
 }
 
+/// A gesture recognizer that never recognizes. It only WATCHES the touches
+/// that reach the PDFView — began, moved, ended — so the reader can tell a
+/// press that made a selection from a scroll or a pinch, without taking a
+/// touch from PDFKit's own recognizers (selection, scrolling, zooming) or
+/// from the SwiftUI tap that toggles the chrome.
+///
+/// Why that is needed: PDFKit raises its own callout as the finger LIFTS
+/// off a new selection (UIKit's text interaction), and an edit menu
+/// presented under it is replaced the moment that happens. "Read from
+/// here" waits for the lift, then presents — see `Coordinator`.
+private final class PDFTouchObserver: UIGestureRecognizer {
+    /// A touch went down.
+    var onBegan: (() -> Void)?
+    /// Every finger is up. `moved`: the touch travelled further than the
+    /// slop; `multiple`: more than one finger took part.
+    var onEnded: ((_ moved: Bool, _ multiple: Bool) -> Void)?
+    /// The touch sequence was taken over — the system (or PDFKit's own
+    /// recognizer) cancelled it. This is NOT a lift: the finger may still
+    /// be on the screen, so the caller waits longer before it acts.
+    var onCancelled: (() -> Void)?
+
+    /// Further than this is a drag, not a press.
+    private let slop: CGFloat = 12
+    private var active = Set<ObjectIdentifier>()
+    private var origin: CGPoint?
+    private var moved = false
+    private var multiple = false
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        for touch in touches {
+            active.insert(ObjectIdentifier(touch))
+        }
+        if active.count > 1 {
+            multiple = true
+        } else if origin == nil, let touch = touches.first, let view {
+            moved = false
+            multiple = false
+            origin = touch.location(in: view)
+        }
+        onBegan?()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let origin, !moved, let touch = touches.first, let view else { return }
+        let point = touch.location(in: view)
+        if abs(point.x - origin.x) > slop || abs(point.y - origin.y) > slop {
+            moved = true
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        finish(touches, cancelled: false)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        finish(touches, cancelled: true)
+    }
+
+    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
+        for touch in touches {
+            active.remove(ObjectIdentifier(touch))
+        }
+        guard active.isEmpty else { return }
+        let wasMoved = moved
+        let wasMultiple = multiple
+        origin = nil
+        if cancelled {
+            onCancelled?()
+        } else {
+            onEnded?(wasMoved, wasMultiple)
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        active = []
+        origin = nil
+        moved = false
+        multiple = false
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
+
 /// PDFKit bridge. THE OPEN RUNS OFF MAIN: `PDFDocument(url:)` is lazy about
 /// page *content*, but the container parse itself — cross-reference table,
 /// page tree, outline destinations — is synchronous, and on the big scanned
@@ -967,6 +1109,12 @@ private struct BookPDFView: UIViewRepresentable {
     /// the document — rows for the Contents sheet, or [] when the PDF has
     /// no resolvable outline.
     var onOutlineLoaded: ([OutlineRow]) -> Void
+    /// The reader picked "Read from here" off the native selection menu.
+    var onReadFromHere: (SelectionOffsetMapper.PdfTextSelection) -> Void
+    /// Whether the book has speech text a selection could start (it has
+    /// chapters). False leaves PDFKit's own selection menu alone: with
+    /// nothing to add to it, replacing it would only take items away.
+    var canReadFromHere: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onPageChange: onPageChange)
@@ -981,6 +1129,8 @@ private struct BookPDFView: UIViewRepresentable {
         // the bleed must be one tone, not two near-matches.
         pdfView.backgroundColor = .systemBackground
         context.coordinator.fitWidth = fitWidth
+        context.coordinator.onReadFromHere = onReadFromHere
+        context.coordinator.canReadFromHere = canReadFromHere
         context.coordinator.attach(pdfView)
         context.coordinator.load(
             url: url,
@@ -996,6 +1146,8 @@ private struct BookPDFView: UIViewRepresentable {
 
     func updateUIView(_ pdfView: PDFView, context: Context) {
         context.coordinator.onPageChange = onPageChange
+        context.coordinator.onReadFromHere = onReadFromHere
+        context.coordinator.canReadFromHere = canReadFromHere
         // A background open that landed before this view joined the
         // hierarchy is applied now (see Coordinator.load).
         context.coordinator.applyOpened(startPageIndex: startPageIndex)
@@ -1084,8 +1236,15 @@ private struct BookPDFView: UIViewRepresentable {
         pdfView.autoScales = false
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate {
         var onPageChange: (Int, Int) -> Void
+        /// "Read from here" off the selection menu — the READER owns the
+        /// playback (it knows the book and its chapters); the view only
+        /// reports WHAT was selected.
+        var onReadFromHere: (SelectionOffsetMapper.PdfTextSelection) -> Void = { _ in }
+        /// False keeps the selection menu out of PDFKit's way (the book has
+        /// no speech text to start).
+        var canReadFromHere = true
         /// The surface width the current scale was fitted against (set by
         /// makeUIView, refreshed by updateUIView).
         var fitWidth: CGFloat = 0
@@ -1093,8 +1252,57 @@ private struct BookPDFView: UIViewRepresentable {
         private weak var pdfView: PDFView?
         private var loadTask: Task<Void, Never>?
 
+        // MARK: - The native selection menu
+
+        /// The selection-changed observer.
+        private var selectionObserver: NSObjectProtocol?
+        /// The menu's interaction — it can present a menu ON DEMAND, which
+        /// is the only way to put "Read from here" over a PDF selection
+        /// (PDFKit's own callout is UIKit's text interaction, and its
+        /// delegate is readonly: there is no public hook for adding an
+        /// item to it).
+        private var selectionMenu: UIEditMenuInteraction?
+        /// The clear view the interaction lives on. It does not intercept
+        /// touches, so PDFKit's own recognizers still get every one.
+        private var menuAnchor: UIView?
+        /// Where the menu points — the selection's rect in the anchor's
+        /// coordinate space.
+        private var menuTargetRect: CGRect = .null
+        /// The touch observer — it only WATCHES the touches.
+        private var touchObserver: PDFTouchObserver?
+        /// When our menu was dismissed. A tap that dismisses it must not
+        /// raise it again.
+        private var lastMenuDismissal: Date?
+        /// Whether the selection changed since the current touch went down.
+        private var selectionChangedDuringTouch = false
+        /// When the selection last changed at all — a selection older than
+        /// `selectionFreshness` is not what the reader just chose.
+        private var lastSelectionChange: Date?
+        /// The pending menu presentation.
+        private var pendingPresentation: Task<Void, Never>?
+
+        /// How long after the finger lifts the menu waits before it goes up.
+        ///
+        /// PDFKit raises its own callout as the finger LIFTS (UIKit's text
+        /// interaction), and an edit menu presented UNDER it is replaced by
+        /// it. So ours waits for the callout to settle and then goes on
+        /// top.
+        private static let menuDelay = 0.3
+        /// A cancelled touch is not a lift — the finger may still be down,
+        /// and PDFKit's callout comes later. The menu waits longer there.
+        private static let cancelledTouchDelay = 0.8
+        /// A presentation this soon after our own menu was dismissed is the
+        /// tap that dismissed it, not a new selection.
+        private static let dismissalGuard = 0.6
+        /// A selection older than this is not what the reader just chose.
+        private static let selectionFreshness = 2.0
+
         init(onPageChange: @escaping (Int, Int) -> Void) {
             self.onPageChange = onPageChange
+            // The coordinator is an NSObject because both of its delegates
+            // (UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate)
+            // are class-bound.
+            super.init()
         }
 
         func attach(_ pdfView: PDFView) {
@@ -1106,6 +1314,15 @@ private struct BookPDFView: UIViewRepresentable {
             ) { [weak self] _ in
                 self?.report()
             }
+            selectionObserver = NotificationCenter.default.addObserver(
+                forName: .PDFViewSelectionChanged,
+                object: pdfView,
+                queue: .main
+            ) { [weak self] _ in
+                self?.selectionChanged()
+            }
+            installSelectionMenu(in: pdfView)
+            installTouchObserver(on: pdfView)
         }
 
         /// One background pass: open + outline walk, then a single
@@ -1175,10 +1392,272 @@ private struct BookPDFView: UIViewRepresentable {
             onPageChange(index, document.pageCount)
         }
 
+        // MARK: - The native selection menu
+
+        /// The menu's anchor: a clear view pinned to the PDFView's edges
+        /// that does not intercept touches, carrying the interaction. The
+        /// menu can then only ever appear because WE present it, and
+        /// PDFKit's own recognizers still get every touch — a long press on
+        /// an annotation, a link or a page stays PDFKit's business.
+        ///
+        /// PDFView is a plain UIView (its scrolling happens in an internal
+        /// scroll view), so a child pinned to its edges sits over the pages
+        /// and stays there.
+        private func installSelectionMenu(in pdfView: PDFView) {
+            let anchor = UIView(frame: pdfView.bounds)
+            anchor.isUserInteractionEnabled = false
+            anchor.backgroundColor = .clear
+            let menu = UIEditMenuInteraction(delegate: self)
+            anchor.addInteraction(menu)
+            pdfView.addSubview(anchor)
+            // The anchor is pinned, not sized from its frame: the PDFView is
+            // born with a zero frame, and an autoresizing mask from zero
+            // stays zero.
+            anchor.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                anchor.leadingAnchor.constraint(equalTo: pdfView.leadingAnchor),
+                anchor.trailingAnchor.constraint(equalTo: pdfView.trailingAnchor),
+                anchor.topAnchor.constraint(equalTo: pdfView.topAnchor),
+                anchor.bottomAnchor.constraint(equalTo: pdfView.bottomAnchor)
+            ])
+            selectionMenu = menu
+            menuAnchor = anchor
+        }
+
+        /// The touch observer: it NEVER recognizes, so PDFKit's own
+        /// recognizers keep every touch. It only watches them, so the reader
+        /// can tell a press that made a selection from a scroll or a pinch.
+        private func installTouchObserver(on pdfView: PDFView) {
+            let observer = PDFTouchObserver()
+            observer.delegate = self
+            observer.cancelsTouchesInView = false
+            observer.onBegan = { [weak self] in
+                self?.touchBegan()
+            }
+            observer.onEnded = { [weak self] moved, multiple in
+                self?.touchEnded(moved: moved, multiple: multiple)
+            }
+            observer.onCancelled = { [weak self] in
+                self?.touchCancelled()
+            }
+            pdfView.addGestureRecognizer(observer)
+            touchObserver = observer
+        }
+
+        /// A touch went down: whatever selection it makes is news.
+        private func touchBegan() {
+            selectionChangedDuringTouch = false
+        }
+
+        /// The press ended — the finger lifted. A press that moved (a
+        /// scroll) or took more than one finger (a pinch) made no
+        /// selection, so the menu stays down.
+        private func touchEnded(moved: Bool, multiple: Bool) {
+            guard !moved, !multiple else { return }
+            scheduleMenuPresentation(after: Self.menuDelay)
+        }
+
+        /// The touch sequence was taken over. That is not a lift — the
+        /// finger may still be on the screen — so the menu waits longer,
+        /// for the lift to have happened and PDFKit's callout to have gone
+        /// up underneath it.
+        private func touchCancelled() {
+            guard selectionChangedDuringTouch else { return }
+            scheduleMenuPresentation(after: Self.cancelledTouchDelay)
+        }
+
+        /// PDFKit's selection changed: a new selection was made, or the old
+        /// one went away.
+        private func selectionChanged() {
+            selectionChangedDuringTouch = true
+            lastSelectionChange = Date()
+            if pdfView?.currentSelection == nil {
+                menuTargetRect = .null
+            }
+        }
+
+        /// Waits, then raises the menu over the selection.
+        private func scheduleMenuPresentation(after seconds: Double) {
+            pendingPresentation?.cancel()
+            pendingPresentation = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.presentSelectionMenuIfNeeded()
+            }
+        }
+
+        /// Raises the menu over the current selection — if there is one, and
+        /// if this press is the one that made it.
+        private func presentSelectionMenuIfNeeded() {
+            guard canReadFromHere, let pdfView else { return }
+            guard let selection = pdfView.currentSelection else { return }
+            // The selection must be the one the reader just made: an older
+            // one PDFKit kept around must not raise the menu on a plain tap.
+            guard let lastSelectionChange,
+                  Date().timeIntervalSince(lastSelectionChange) < Self.selectionFreshness else { return }
+            // A tap that dismissed our menu must not raise it again.
+            if let lastMenuDismissal,
+               Date().timeIntervalSince(lastMenuDismissal) < Self.dismissalGuard,
+               !selectionChangedDuringTouch {
+                return
+            }
+            guard let page = preferredPage(for: selection, in: pdfView) else { return }
+            let rect = pdfView.convert(selection.bounds(for: page), from: page)
+            guard !rect.isNull, !rect.isEmpty else { return }
+            menuTargetRect = menuAnchor?.convert(rect, from: pdfView) ?? rect
+            let configuration = UIEditMenuConfiguration(
+                identifier: nil,
+                sourcePoint: CGPoint(x: menuTargetRect.midX, y: menuTargetRect.midY)
+            )
+            selectionMenu?.presentEditMenu(with: configuration)
+        }
+
+        /// The page the menu points at: the page on screen, if the
+        /// selection is on it, else the selection's first page.
+        private func preferredPage(for selection: PDFSelection, in pdfView: PDFView) -> PDFPage? {
+            if let current = pdfView.currentPage,
+               selection.pages.contains(where: { $0 === current }) {
+                return current
+            }
+            return selection.pages.first
+        }
+
+        /// The selection as the mapper needs it — read off the selection as
+        /// the menu item is TAPPED (the menu's own selection is the truth:
+        /// one reported earlier is stale the moment the handles move).
+        private func snapshotForCurrentSelection() -> SelectionOffsetMapper.PdfTextSelection? {
+            guard let pdfView,
+                  let document = pdfView.document,
+                  let selection = pdfView.currentSelection,
+                  let page = preferredPage(for: selection, in: pdfView) else { return nil }
+            let indexInSelection = selection.pages.firstIndex { $0 === page }
+            let range = indexInSelection.map { selection.range(at: $0, on: page) }
+            // PDFKit reports "no range" as NSNotFound.
+            var location: Int?
+            if let range, range.location != NSNotFound {
+                location = range.location
+            }
+            return SelectionOffsetMapper.PdfTextSelection(
+                text: selection.string ?? "",
+                pageText: page.string ?? "",
+                pageIndex: document.index(for: page),
+                location: location,
+                readingOrderFraction: readingOrderFraction(of: selection, on: page)
+            )
+        }
+
+        /// Where the selection sits in the page's READING order, 0 (first)
+        /// to 1 (last) — the order the engine reads the page in: top to
+        /// bottom, the left column before the right. It is what tells two
+        /// occurrences of one word apart.
+        ///
+        /// PDF space has its origin at the BOTTOM left, so "down the page"
+        /// is measured from the top edge. A two-column page is split at
+        /// its gutter by the very test the speech text was built with
+        /// (`PdfText.columnSplit`), so the column tells the two halves
+        /// apart.
+        private func readingOrderFraction(of selection: PDFSelection, on page: PDFPage) -> Double? {
+            let pageBounds = page.bounds(for: .mediaBox)
+            guard pageBounds.height > 0 else { return nil }
+            let bounds = selection.bounds(for: page)
+            guard !bounds.isNull, !bounds.isEmpty else { return nil }
+            let vertical = min(max(Double((pageBounds.maxY - bounds.midY) / pageBounds.height), 0), 1)
+            let lines = PdfText.lines(of: page)
+            if let split = PdfText.columnSplit(page: page, lines: lines) {
+                // The gutter is the boundary between the two columns: a
+                // selection left of it is in the first half, one right of
+                // it in the second.
+                if bounds.midX < split.left.maxX {
+                    return vertical / 2
+                }
+                return 0.5 + vertical / 2
+            }
+            return vertical
+        }
+
+        // MARK: UIEditMenuInteractionDelegate
+
+        /// The menu at the selection.
+        ///
+        /// PDFKit's own callout is UIKit's text interaction, and there is no
+        /// public hook for adding an item to it — so ours is raised OVER it
+        /// instead. That means this menu has to carry Copy itself: the
+        /// callout underneath may never be seen, and the reader must still
+        /// be able to copy the passage.
+        func editMenuInteraction(
+            _ interaction: UIEditMenuInteraction,
+            menuFor configuration: UIEditMenuConfiguration,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            guard canReadFromHere, pdfView?.currentSelection != nil else { return nil }
+            // `UIMenuElement.title` is NONNULL (a plain String, not an
+            // optional) — `UIMenu`'s own title is the nullable one.
+            let extras = suggestedActions.filter {
+                !$0.title.localizedCaseInsensitiveContains("copy")
+            }
+            return UIMenu(title: "", children: extras + [
+                UIAction(
+                    title: String(localized: "Read from here"),
+                    image: UIImage(systemName: "play.circle")
+                ) { [weak self] _ in
+                    guard let self, let selection = self.snapshotForCurrentSelection() else { return }
+                    self.onReadFromHere(selection)
+                },
+                UIAction(
+                    title: String(localized: "Copy"),
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    UIPasteboard.general.string = self.pdfView?.currentSelection?.string
+                }
+            ])
+        }
+
+        /// Where the menu points: the selection's own rect in the
+        /// interaction's view, so the arrow lands on the selected passage
+        /// and not on the middle of the screen. `CGRect.null` (the default
+        /// before a selection) tells UIKit to use its own centred rect.
+        func editMenuInteraction(
+            _ interaction: UIEditMenuInteraction,
+            targetRectFor configuration: UIEditMenuConfiguration
+        ) -> CGRect {
+            menuTargetRect
+        }
+
+        /// The menu is gone. A tap that dismissed it must not raise it
+        /// again, so the time is stamped.
+        func editMenuInteraction(
+            _ interaction: UIEditMenuInteraction,
+            willDismissMenuFor configuration: UIEditMenuConfiguration,
+            animator: UIEditMenuInteractionAnimating
+        ) {
+            lastMenuDismissal = Date()
+            menuTargetRect = .null
+        }
+
+        // MARK: UIGestureRecognizerDelegate
+
+        /// The touch observer watches; it never competes. It has to be
+        /// allowed to see the touches alongside PDFKit's own recognizers.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
         deinit {
             if let observer {
                 NotificationCenter.default.removeObserver(observer)
             }
+            if let selectionObserver {
+                NotificationCenter.default.removeObserver(selectionObserver)
+            }
+            pendingPresentation?.cancel()
             loadTask?.cancel()
         }
     }

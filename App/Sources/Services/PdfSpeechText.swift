@@ -62,6 +62,20 @@ enum PdfSpeechText {
         }.value
     }
 
+    /// The chapter's page-offset sidecar — where each page's text starts in
+    /// the chapter's speech text, the file `chapterText` writes beside the
+    /// text. "Read from here" maps a selection through it; the file read is
+    /// off-main like every other. Empty when the sidecar was never written
+    /// (a cache from before it existed) — the mapper then falls back to the
+    /// whole chapter.
+    static func pageOffsets(book: Book, chapterIndex: Int) async -> [PdfPageOffset] {
+        let url = BooksStore.speechTextOffsetsURL(book, chapterIndex: chapterIndex)
+        return await Task.detached(priority: .utility) { () -> [PdfPageOffset] in
+            guard let data = try? Data(contentsOf: url) else { return [] }
+            return (try? JSONDecoder().decode([PdfPageOffset].self, from: data)) ?? []
+        }.value
+    }
+
     private static func extract(page: PDFPage, cacheKey: String, forceOCR: Bool) -> String {
         let key = cacheKey as NSString
         if let cached = pageTextCache.object(forKey: key) {

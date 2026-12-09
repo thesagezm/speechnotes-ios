@@ -17,18 +17,6 @@ public struct PdfChapter: Codable, Equatable, Hashable {
     }
 }
 
-/// Where a page's text starts inside its chapter's speech text — the
-/// read-along page-sync sidecar (`text/NNNN.pages.json`).
-public struct PdfPageOffset: Codable, Equatable, Hashable {
-    public var page: Int
-    public var utf16Offset: Int
-
-    public init(page: Int, utf16Offset: Int) {
-        self.page = page
-        self.utf16Offset = utf16Offset
-    }
-}
-
 /// PDF → speech-text logic. The PDF's outline tree IS its chapter list; when
 /// a PDF has none, headings are detected from line geometry (a heading line is
 /// significantly taller than the modal body line — the geometric sibling of
