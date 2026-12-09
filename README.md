@@ -60,9 +60,11 @@ Work in progress — not a release yet; this is the device-test build.
   the top").
 - **"Read from here."** Select a passage and start the voice at that
   point — in the notes editor's selection menu, in the markdown preview's
-  prose, and in a book's reader (epub, mobi/azw3/fb2/rtf/html). The
-  selection is mapped onto the text the engine will actually read, so the
-  voice starts at the word you touched. The book's menu also carries Copy.
+  prose, and in a book's reader: epub, mobi/azw3/fb2/rtf/html/txt, and
+  PDF. The selection is mapped onto the text the engine will actually
+  read, so the voice starts at the word you touched — in a two-column
+  PDF, on the page and column you touched. The book's menu also carries
+  Copy.
 - **Decks show their first slide on the shelf.** A PowerPoint deck used to
   wear the same generic "SLIDES" tile as every other deck; it now shows
   its own first slide, rendered by the same engine the reader uses.
