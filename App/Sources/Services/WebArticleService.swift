@@ -135,6 +135,10 @@ final class WebArticleService {
     private static let pageFetchConcurrency = 3
     /// A feed note's body cap.
     private static let maxFeedBodyChars = 400_000
+    /// Under this many characters the direct pass is treated as a
+    /// SCRAP, not an article: the rendered pass is worth its extra
+    /// seconds even when the direct pass "succeeded".
+    private static let thinArticleChars = 400
 
     /// Entry dates, in the reader's own locale.
     private static let feedDateFormatter: DateFormatter = {
@@ -161,12 +165,23 @@ final class WebArticleService {
 
     func article(from url: URL, options: Options = Options()) async -> WebArticle? {
         guard url.scheme == "http" || url.scheme == "https" else { return nil }
-        guard let fetched = await fetch(url) else { return nil }
+
+        // The direct fetch is allowed to FAIL. A page that refuses a
+        // plain URLSession request (403/429 from bot protection, a cold
+        // CDN edge, a dropped connection) is exactly the case the
+        // RENDERED pass exists for — a real browser gets the page. The
+        // old code returned nil the moment the fetch failed, so the
+        // rendered pass was unreachable and the reader got the bare
+        // link instead of the article. The fallback now runs for a
+        // failed fetch as well as for a page Readability could not
+        // read.
+        let fetched = await fetch(url)
 
         // FEED-FIRST: a feed is a feed, never a page to scrape. The
         // content type is the first signal, the first bytes the fallback
         // (servers mislabel feeds more often than they mislabel pages).
-        if FeedParser.isFeed(contentType: fetched.contentType, data: fetched.data),
+        if let fetched,
+           FeedParser.isFeed(contentType: fetched.contentType, data: fetched.data),
            let feed = FeedParser.parse(data: fetched.data) {
             Log.shared.info("WebArticle: feed import (\(feed.format.rawValue), \(feed.entries.count) entries) — \(url.absoluteString)")
             let article = await importFeed(feed, sourceURL: url)
@@ -174,9 +189,8 @@ final class WebArticleService {
             return article
         }
 
-        guard let html = fetched.text else { return nil }
         var article: WebArticle?
-        if let parsed = await parse(html: html, baseURL: url) {
+        if let html = fetched?.text, let parsed = await parse(html: html, baseURL: url) {
             // The heuristics stay as the DIAGNOSTIC: they say WHY a page
             // looks walled. They do NOT try to defeat it — the bypass is
             // gone — they only tell the reader that what follows is the
@@ -205,12 +219,22 @@ final class WebArticleService {
             Log.shared.info("WebArticle: readability found nothing in fetched HTML — \(url.absoluteString)")
         }
 
-        if article == nil, options.allowRenderedFallback {
-            // Last resort for JS app shells: render the page and extract
-            // from the live DOM.
-            if let rendered = await render(url: url) {
-                Log.shared.info("WebArticle: rendered fallback import (\(rendered.text.count) chars) — \(url.absoluteString)")
-                article = rendered
+        if options.allowRenderedFallback {
+            // Last resort for JS app shells — and for the pages the
+            // direct fetch could not get at all. The rendered pass wins
+            // when the direct pass produced NOTHING, and also when it
+            // produced only a scrap (a cookie wall or a JS shell can
+            // leave a heading and a nav bar behind): a real browser
+            // usually sees the whole article there.
+            let directIsThin = (article?.text.count ?? 0) < Self.thinArticleChars
+            if article == nil || directIsThin {
+                if let rendered = await render(url: url) {
+                    let better = article == nil || rendered.text.count > (article?.text.count ?? 0)
+                    if better {
+                        Log.shared.info("WebArticle: rendered fallback import (\(rendered.text.count) chars) — \(url.absoluteString)")
+                        article = rendered
+                    }
+                }
             }
         }
         await captureImages(for: article)
@@ -387,28 +411,63 @@ final class WebArticleService {
     }
 
     private func fetch(_ url: URL) async -> FetchedPage? {
+        // The reader used to have to press "import" AGAIN for the page
+        // that failed the first time — the importer saved the bare link
+        // and stopped. A page that refuses one plain request often
+        // serves the next one (a cold CDN edge, a rate limiter that
+        // lets the retry through), so a TRANSIENT failure is retried
+        // once here, inside the import.
+        for attempt in 1...2 {
+            switch await fetchOnce(url) {
+            case .page(let page):
+                return page
+            case .transient(let reason):
+                Log.shared.error("WebArticle: fetch \(reason) — \(url.absoluteString)")
+                guard attempt == 1 else { return nil }
+                // A short beat: a rate limiter needs a moment before it
+                // serves the same URL again.
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            case .permanent(let reason):
+                Log.shared.error("WebArticle: fetch \(reason) — \(url.absoluteString)")
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// One direct request. The outcome says whether a retry could help.
+    private enum FetchOutcome {
+        case page(FetchedPage)
+        /// A dropped connection, a timeout, or a status a second try
+        /// can plausibly get past (429, 5xx).
+        case transient(String)
+        /// A status no retry changes (404, 403, 410 …).
+        case permanent(String)
+    }
+
+    private func fetchOnce(_ url: URL) async -> FetchOutcome {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         guard let (data, response) = try? await fetchSession.data(for: request) else {
-            Log.shared.error("WebArticle: fetch failed — \(url.absoluteString)")
-            return nil
+            return .transient("failed")
         }
-        guard let http = response as? HTTPURLResponse else { return nil }
+        guard let http = response as? HTTPURLResponse else { return .transient("failed") }
         guard (200..<300).contains(http.statusCode) else {
-            Log.shared.error("WebArticle: fetch status \(http.statusCode) — \(url.absoluteString)")
-            return nil
+            let transientStatuses: Set<Int> = [408, 425, 429, 500, 502, 503, 504]
+            let reason = "status \(http.statusCode)"
+            return transientStatuses.contains(http.statusCode) ? .transient(reason) : .permanent(reason)
         }
         guard data.count <= Self.maxPageBytes else {
-            Log.shared.error("WebArticle: page too large (\(data.count) bytes) — \(url.absoluteString)")
-            return nil
+            // Too big is too big: the rendered pass is the way past it.
+            return .permanent("page too large (\(data.count) bytes)")
         }
         let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .isoLatin1)
-        return FetchedPage(
+        return .page(FetchedPage(
             data: data,
             text: text,
             contentType: http.value(forHTTPHeaderField: "Content-Type")
-        )
+        ))
     }
 
     // MARK: - Passes
