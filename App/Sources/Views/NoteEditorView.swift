@@ -311,27 +311,29 @@ struct NoteEditorView: View {
     }
 
     /// The reading view's "Edit" button — flat paper on E-Ink, a soft
-    /// capsule elsewhere. It replaced a bare pencil glyph at 40 % opacity
-    /// that nobody could find.
+    /// disc elsewhere. ICON ONLY: the labelled capsule ("Edit" + pencil)
+    /// was wide enough to cover the note's first lines while reading,
+    /// which is what the reader complained about. The pencil alone says
+    /// the same thing and takes a corner; the accessibility label below
+    /// still names the action.
     private var editButtonLabel: some View {
-        let label = Label("Edit", systemImage: "pencil")
+        let label = Image(systemName: "pencil")
             .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .frame(width: 34, height: 34)
             .background {
                 if isEInk {
-                    // Flat paper with an ink hairline — the button keeps its
-                    // capsule shape, the E-Ink rules keep their flatness.
-                    Capsule()
+                    // Flat paper with an ink hairline — the E-Ink rules
+                    // keep their flatness.
+                    Circle()
                         .fill(EInk.paper)
-                        .overlay(Capsule().strokeBorder(EInk.ink, lineWidth: EInk.hairline))
+                        .overlay(Circle().strokeBorder(EInk.ink, lineWidth: EInk.hairline))
                 } else {
-                    Capsule().fill(.regularMaterial)
+                    Circle().fill(.regularMaterial)
                 }
             }
             .overlay {
                 if !isEInk {
-                    Capsule().strokeBorder(Color.primary.opacity(0.08))
+                    Circle().strokeBorder(Color.primary.opacity(0.08))
                 }
             }
         return Group {
@@ -887,9 +889,10 @@ struct NoteEditorView: View {
             // 40% opacity in the corner: in the reading view a tap does
             // nothing but toggle the chrome, so a user who wanted to type
             // tapped the note again and again ("to start typing something
-            // one may need to click a number of times"). The button now
-            // says what it does, and it hands the keyboard to the editor —
-            // one tap from reading to typing.
+            // one may need to click a number of times"). The button hands
+            // the keyboard to the editor — one tap from reading to typing —
+            // and it is ICON ONLY, so it stops covering the note's first
+            // lines.
             Button {
                 Haptics.tap()
                 showPreview = false
@@ -899,7 +902,7 @@ struct NoteEditorView: View {
                 editButtonLabel
             }
             .buttonStyle(.plain)
-            .padding(10)
+            .padding(8)
             .accessibilityLabel("Edit note")
             .accessibilityHint("Switch to edit mode and start typing")
         }
