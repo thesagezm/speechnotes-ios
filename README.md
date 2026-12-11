@@ -60,11 +60,27 @@ Work in progress — not a release yet; this is the device-test build.
   the top").
 - **"Read from here."** Select a passage and start the voice at that
   point — in the notes editor's selection menu, in the markdown preview's
-  prose, and in a book's reader: epub, mobi/azw3/fb2/rtf/html/txt, and
-  PDF. The selection is mapped onto the text the engine will actually
-  read, so the voice starts at the word you touched — in a two-column
-  PDF, on the page and column you touched. The book's menu also carries
-  Copy.
+  prose, and in a book's reader: epub, mobi/azw3/fb2/rtf/html/txt, PDF,
+  and **slide decks**. The selection is mapped onto the text the engine
+  will actually read, so the voice starts at the word you touched — in a
+  two-column PDF, on the page and column you touched, and on the slide
+  the passage sits on. The book's menu also carries Copy, and **"Read
+  from here" is always in it** — greyed out, never missing, when there is
+  nothing to act on.
+- **An article that would not fetch no longer saves the bare link.** The
+  import used to stop at the first failed request and leave the reader
+  with the URL; it now retries a transient failure once and falls back to
+  rendering the page in a web view — the path that was unreachable for
+  exactly the pages it exists for.
+- **Large notes scroll.** The preview parses the note off the main
+  thread, draws it in bounded chunks and measures each chunk once, so a
+  very long note no longer stutters or takes the app down.
+- **The note's edit button is a pencil again.** It was a labelled capsule
+  that covered the note's first lines while reading; it is now the icon
+  alone, in a corner.
+- **A book card opens that book.** The shelf now navigates by the book's
+  immutable id, and its order is fully determined — so the card under
+  your finger is the card you aimed at.
 - **Decks show their first slide on the shelf.** A PowerPoint deck used to
   wear the same generic "SLIDES" tile as every other deck; it now shows
   its own first slide, rendered by the same engine the reader uses.
