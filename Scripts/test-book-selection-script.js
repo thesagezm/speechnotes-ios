@@ -58,6 +58,11 @@ function timing(script, name, fallback) {
   return match ? Number(match[1]) : fallback;
 }
 
+// The script's look-again window: how long the "is there a selection
+// yet?" loop runs before it gives up. It is read off the script, so the
+// harness never has to be told what the script does.
+let SETTLE_WINDOW_MS = 1000;
+
 // ---- stand-ins -------------------------------------------------------------
 // A controllable event loop: postMessage deliveries are queued tasks, the
 // timers run on a clock the tests turn by hand. Nothing here is async.
@@ -290,6 +295,10 @@ class World {
       getRangeAt: () => range,
       toString: () => opts.text
     };
+    // A browser fires `selectionchange` when the selection changes, and
+    // the script listens for it: that is the event that says "the
+    // selection is ready NOW" while a press is held.
+    this.emit(win, 'selectionchange', { target: container });
     return win.selection;
   }
 
@@ -353,9 +362,11 @@ class World {
 
   // The full round a frame's report may need: the request travels, the
   // answer travels back, and the timeout runs out if nothing answered.
+  // The clock covers the script's whole look-again window, so a case that
+  // expects "nothing is left running" really means it.
   settle() {
     this.loop.drain();
-    this.loop.advance(1000);
+    this.loop.advance(SETTLE_WINDOW_MS);
     this.loop.drain();
   }
 }
@@ -505,6 +516,7 @@ function main() {
   new vm.Script(script); // syntax — what `node --check` does
   const RELAY_TIMEOUT_MS = timing(script, 'RELAY_TIMEOUT_MS', 150);
   const PRESS_MS = timing(script, 'PRESS_MS', 450);
+  SETTLE_WINDOW_MS = timing(script, 'PRESS_SETTLE_WINDOW_MS', 4710);
 
   // ---- 1. where the menu goes ------------------------------------------------
   console.log('1. where the menu goes');
@@ -713,13 +725,27 @@ function main() {
     if (before) world.select(world.top, before);
     const where = target ? target(world) : p.text;
     world.touch(world.top, 'touchstart', FINGER, FINGER, where);
+    // The events happen in CLOCK order: the finger lifts at `upAt`, the
+    // selection appears at `selectAt`, and whichever comes first comes
+    // first. (A selection that appears after the finger is gone is not a
+    // press — that is the case the tap below pins.)
+    const steps = [];
     if (selectAt !== null) {
-      world.loop.advance(selectAt - world.loop.now);
-      world.select(world.top, { text, rect: SELECTION_RECT });
+      steps.push({
+        at: selectAt,
+        run: () => world.select(world.top, { text, rect: SELECTION_RECT })
+      });
     }
     if (upAt !== null) {
-      world.loop.advance(Math.max(0, upAt - world.loop.now));
-      world.touch(world.top, 'touchend', [], FINGER, where);
+      steps.push({
+        at: upAt,
+        run: () => world.touch(world.top, 'touchend', [], FINGER, where)
+      });
+    }
+    steps.sort((a, b) => a.at - b.at);
+    for (const step of steps) {
+      world.loop.advance(Math.max(0, step.at - world.loop.now));
+      step.run();
     }
     world.loop.advance(3000);
     return world;
@@ -836,6 +862,51 @@ function main() {
     world.select(world.top, { text: 'brown fox', rect: SELECTION_RECT });
     world.loop.advance(3000);
     check('a 5 px drift: still a press', world.native.length, 1);
+  }
+  {
+    // A selection that arrives LATE — after the old watch window had
+    // closed — is still reported, because the selection itself says so
+    // (`selectionchange`) while the press is held. On a slow device the
+    // selection can take seconds to settle, and the reader used to get
+    // WebKit's own callout instead of ours.
+    const { world, p } = pressWorld(script);
+    world.touch(world.top, 'touchstart', FINGER, FINGER, p.text);
+    world.loop.advance(2000);
+    world.select(world.top, { text: 'brown fox', rect: SELECTION_RECT });
+    check('a late selection, while the press is held: reported at once', world.native.length, 1);
+    world.loop.advance(3000);
+    check('… and only once', world.native.length, 1);
+  }
+  {
+    // A press ON a passage that is ALREADY selected is a deliberate
+    // request, and it is reported. The old script skipped every selection
+    // that was already there when the finger went down, so the menu came
+    // up only the FIRST time on a passage — the reader's "sometimes it is
+    // there, sometimes it is not".
+    const ON_TEXT = [[50, 50]];   // inside SELECTION_RECT
+    const world = new World();
+    world.install(script, world.top);
+    const p = world.passage(world.top);
+    world.select(world.top, { text: 'brown fox', rect: SELECTION_RECT });
+    world.contextmenu(world.top, p.text);        // the first report
+    world.loop.advance(1000);                     // … well past the duplicate window
+    world.touch(world.top, 'touchstart', ON_TEXT, ON_TEXT, p.text);
+    world.loop.advance(PRESS_MS + 50);
+    world.select(world.top, { text: 'brown fox', rect: SELECTION_RECT });
+    world.loop.advance(300);
+    check('a press on an already-selected passage: reported again', world.native.length, 2);
+  }
+  {
+    // … but a press somewhere ELSE on a page that still carries an old
+    // selection is not a request for that selection: it is left alone.
+    const world = new World();
+    world.install(script, world.top);
+    const p = world.passage(world.top);
+    world.select(world.top, { text: 'brown fox', rect: SELECTION_RECT });
+    world.touch(world.top, 'touchstart', FINGER, FINGER, p.text);   // far from the selection
+    world.loop.advance(PRESS_MS + 50);
+    world.loop.advance(3000);
+    check('a press away from the old selection: still not reported', world.native.length, 0);
   }
 
   // ---- 7. both triggers, one selection -------------------------------------------------

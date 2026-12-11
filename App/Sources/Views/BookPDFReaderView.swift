@@ -1593,7 +1593,17 @@ private struct BookPDFView: UIViewRepresentable {
             menuFor configuration: UIEditMenuConfiguration,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard canReadFromHere, pdfView?.currentSelection != nil else { return nil }
+            // The menu is ALWAYS offered, and "Read from here" is ALWAYS
+            // in it. The old code returned nil unless there was a current
+            // selection AND the book had chapters — so the item appeared
+            // and disappeared with the selection, and the reader saw
+            // PDFKit's own callout (which has no "Read from here" at all)
+            // whenever ours was not raised. A menu item that vanishes
+            // reads as "the selection is broken"; the note editor's menu
+            // solved the same problem by keeping the item and GREYING it
+            // when there is nothing to act on.
+            let selection = pdfView?.currentSelection
+            let canRead = canReadFromHere && selection != nil
             // `UIMenuElement.title` is NONNULL (a plain String, not an
             // optional) — `UIMenu`'s own title is the nullable one.
             let extras = suggestedActions.filter {
@@ -1602,14 +1612,16 @@ private struct BookPDFView: UIViewRepresentable {
             return UIMenu(title: "", children: extras + [
                 UIAction(
                     title: String(localized: "Read from here"),
-                    image: UIImage(systemName: "play.circle")
+                    image: UIImage(systemName: "play.circle"),
+                    attributes: canRead ? [] : [.disabled]
                 ) { [weak self] _ in
                     guard let self, let selection = self.snapshotForCurrentSelection() else { return }
                     self.onReadFromHere(selection)
                 },
                 UIAction(
                     title: String(localized: "Copy"),
-                    image: UIImage(systemName: "doc.on.doc")
+                    image: UIImage(systemName: "doc.on.doc"),
+                    attributes: selection == nil ? [.disabled] : []
                 ) { [weak self] _ in
                     guard let self else { return }
                     UIPasteboard.general.string = self.pdfView?.currentSelection?.string

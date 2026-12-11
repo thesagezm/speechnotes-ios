@@ -424,4 +424,34 @@ final class SelectionOffsetMapperTests: XCTestCase {
         XCTAssertNil(pdfOffset("Some", at: 0, onPage: "Some text.", pageIndex: 0, offsets: offsets, speech: ""))
         XCTAssertNil(pdfOffset(" \n ", at: 0, onPage: "Some text.", pageIndex: 0, offsets: offsets, speech: speech))
     }
+
+    // MARK: - The slide deck's own shapes
+
+    /// A deck paragraph, as the deck's page reports it: the BULLET is
+    /// stripped (the engine never reads one), but the space that followed
+    /// it in the DOM is still there. The engine reads the slide's text
+    /// line by line, so the paragraph is one line of it.
+    func testDeckParagraphWithStrippedBulletMapsOntoTheSlideText() {
+        let speech = "Slide title\nThe quick brown fox jumps\nA second paragraph"
+        // The DOM's block text: the bullet is gone, the space after it is
+        // not.
+        let block = " The quick brown fox jumps"
+        // The selection starts at "brown" — 11 units into the block.
+        // "Slide title\n" is 12 units and "The quick " is 10, so "brown"
+        // starts at 22 in the slide's text.
+        XCTAssertEqual(
+            SelectionOffsetMapper.speechOffset(blockText: block, blockOffset: 11, speechText: speech),
+            22
+        )
+    }
+
+    /// A deck table cell: the engine speaks the row's cells joined with
+    /// ", ", so a cell's text is a piece of that line.
+    func testDeckTableCellMapsOntoTheJoinedRow() {
+        let speech = "Revenue, Costs, Total"
+        XCTAssertEqual(
+            SelectionOffsetMapper.speechOffset(blockText: "Costs", blockOffset: 0, speechText: speech),
+            9
+        )
+    }
 }

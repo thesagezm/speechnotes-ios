@@ -514,6 +514,95 @@ public enum DeckHTML {
             report(i);
         }
 
+        // --- the reader's selection -------------------------------------------
+        // "Read from here" on a slide needs three things the native side
+        // cannot work out for itself: WHICH slide the selection sits on, the
+        // paragraph's text, and where in that paragraph the selection starts.
+        //
+        // The slide comes from the DOM, not from the viewport: the selection
+        // lives INSIDE a slide's section, and the section's place in the
+        // document is the slide's number. (The viewport's centre would be a
+        // guess — a half-visible neighbour is selectable too.)
+        //
+        // The paragraph text is the bullet-FREE text: the engine reads the
+        // paragraph's runs alone (the assembler never speaks a bullet), so a
+        // text that still carries the bullet glyph describes a string the
+        // engine does not have. The bullet leads the paragraph, so it is
+        // dropped from the text AND from the offset — otherwise the two
+        // would not describe the same string.
+        function elementOf(node) {
+            var n = node;
+            while (n && n.nodeType === 3) { n = n.parentNode; }
+            return n && n.nodeType === 1 ? n : null;
+        }
+
+        // The nearest paragraph or table cell around a node — the blocks the
+        // engine reads. NOT the text box: it holds every paragraph of a
+        // shape at once, and the selection sits in ONE of them.
+        function blockOf(node) {
+            var n = elementOf(node);
+            while (n) {
+                var tag = n.tagName ? n.tagName.toLowerCase() : '';
+                if (tag === 'p' || tag === 'td' || tag === 'th') { return n; }
+                n = n.parentNode;
+            }
+            return null;
+        }
+
+        // The slide a node belongs to — its section's place in the deck.
+        function slideOf(node) {
+            var n = elementOf(node);
+            while (n) {
+                if (n.classList && n.classList.contains('slide')) {
+                    var els = slides();
+                    for (var i = 0; i < els.length; i++) {
+                        if (els[i] === n) { return i; }
+                    }
+                    return -1;
+                }
+                n = n.parentNode;
+            }
+            return -1;
+        }
+
+        // The selection, in the terms the engine reads. Null when there is
+        // no selection — the native side then keeps whatever it had.
+        function selectionInfo() {
+            var sel = window.getSelection ? window.getSelection() : null;
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) { return null; }
+            var range = sel.getRangeAt(0);
+            var block = blockOf(range.startContainer);
+            if (!block) { return null; }
+            var text = block.textContent || '';
+            var offset = 0;
+            try {
+                var pre = range.cloneRange();
+                pre.selectNodeContents(block);
+                pre.setEnd(range.startContainer, range.startOffset);
+                offset = String(pre).length;
+            } catch (e) {
+                offset = 0;
+            }
+            // The bullet: a leading decoration the engine never reads. An
+            // image bullet contributes no characters at all.
+            var bullet = block.querySelector ? block.querySelector('.blt, .blt-img') : null;
+            var bulletText = bullet ? (bullet.textContent || '') : '';
+            if (bulletText && text.indexOf(bulletText) === 0) {
+                text = text.slice(bulletText.length);
+                offset = Math.max(0, offset - bulletText.length);
+            }
+            // Where the selection sits, in the viewport's CSS pixels — the
+            // native menu's arrow points at this rect.
+            var rect = range.getBoundingClientRect();
+            return {
+                slide: slideOf(range.startContainer),
+                blockText: text,
+                blockOffset: offset,
+                selectedText: String(sel),
+                rect: { x: rect.left, y: rect.top, w: rect.width, h: rect.height }
+            };
+        }
+
         var scrollTimer = null;
         window.addEventListener('scroll', function () {
             if (scrollTimer) { return; }
@@ -526,8 +615,15 @@ public enum DeckHTML {
         // A tap on the page reports chrome: the reader hides its bars while
         // reading (a WKWebView swallows SwiftUI taps, which is why the
         // report comes from here, exactly like the epub shell's chromeTap).
+        //
+        // A tap that left a SELECTION behind is not a tap on the chrome: it
+        // is the end of a long press, and the reader's own menu is up over
+        // the passage. Toggling the bars then would hide the very menu the
+        // reader is about to choose from.
         document.addEventListener('click', function (ev) {
             if (ev.target && ev.target.closest && ev.target.closest('a')) { return; }
+            var sel = window.getSelection ? window.getSelection() : null;
+            if (sel && !sel.isCollapsed && String(sel).trim()) { return; }
             post('chromeTap:0');
         }, true);
 
@@ -535,6 +631,7 @@ public enum DeckHTML {
             show: show,
             step: step,
             current: nearest,
+            selectionInfo: selectionInfo,
             setFit: function (mode, manual) {
                 cfg.fit = mode; cfg.manual = +manual || 1;
                 applyFit();

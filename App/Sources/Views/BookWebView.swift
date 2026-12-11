@@ -607,7 +607,14 @@ struct BookWebView: UIViewRepresentable {
 
         @MainActor private func presentSelection(_ payload: SelectionPayload) {
             pendingSelection = payload.selection
-            guard let x = payload.rectX, let y = payload.rectY else { return }
+            guard let x = payload.rectX, let y = payload.rectY else {
+                // No rect in the report: the menu still goes up, in the
+                // middle of the page. A menu in the wrong place beats no
+                // menu — and NO menu is what the reader saw when the
+                // report lost its rect.
+                presentSelectionMenu(at: .null)
+                return
+            }
             let size = CGSize(
                 width: payload.rectWidth ?? 1,
                 height: payload.rectHeight ?? 1
@@ -635,18 +642,26 @@ struct BookWebView: UIViewRepresentable {
             let scrollView = webView.scrollView
             let inset = scrollView.adjustedContentInset
             let zoom = scrollView.zoomScale
-            let scaled = CGRect(
-                x: rect.minX * zoom,
-                y: rect.minY * zoom,
-                width: rect.width * zoom,
-                height: rect.height * zoom
-            )
-            let contentPoint = CGPoint(
-                x: scaled.minX + scrollView.contentOffset.x + inset.left,
-                y: scaled.minY + scrollView.contentOffset.y + inset.top
-            )
-            let origin = scrollView.convert(contentPoint, to: webView)
-            let targetRect = CGRect(origin: origin, size: scaled.size)
+            let targetRect: CGRect
+            if rect.isNull || rect.isEmpty {
+                // No usable rect: the menu points at the middle of the
+                // page rather than not going up at all.
+                let bounds = webView.bounds
+                targetRect = CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
+            } else {
+                let scaled = CGRect(
+                    x: rect.minX * zoom,
+                    y: rect.minY * zoom,
+                    width: rect.width * zoom,
+                    height: rect.height * zoom
+                )
+                let contentPoint = CGPoint(
+                    x: scaled.minX + scrollView.contentOffset.x + inset.left,
+                    y: scaled.minY + scrollView.contentOffset.y + inset.top
+                )
+                let origin = scrollView.convert(contentPoint, to: webView)
+                targetRect = CGRect(origin: origin, size: scaled.size)
+            }
             menuTargetRect = targetRect
             let configuration = UIEditMenuConfiguration(
                 identifier: nil,
@@ -669,7 +684,16 @@ struct BookWebView: UIViewRepresentable {
             menuFor configuration: UIEditMenuConfiguration,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard let selection = pendingSelection else { return nil }
+            // The menu is ALWAYS offered, and "Read from here" is ALWAYS
+            // in it. The old code returned nil without a pending
+            // selection — so the menu (and the item) appeared and
+            // disappeared with the selection, and the reader was left
+            // with WebKit's own callout, which has no "Read from here"
+            // at all. A menu item that vanishes reads as "the selection
+            // is broken"; the note editor's menu solved the same problem
+            // by keeping the item and GREYING it when there is nothing
+            // to act on.
+            let selection = pendingSelection
             // `UIMenuElement.title` is NONNULL (a plain String, not an
             // optional) — `UIMenu`'s own title is the nullable one.
             let extras = suggestedActions.filter {
@@ -678,15 +702,18 @@ struct BookWebView: UIViewRepresentable {
             return UIMenu(title: "", children: extras + [
                 UIAction(
                     title: String(localized: "Read from here"),
-                    image: UIImage(systemName: "play.circle")
+                    image: UIImage(systemName: "play.circle"),
+                    attributes: selection == nil ? [.disabled] : []
                 ) { [weak self] _ in
-                    guard let self, let parent = self.parent else { return }
+                    guard let self, let selection, let parent = self.parent else { return }
                     parent.onReadFromHere?(selection)
                 },
                 UIAction(
                     title: String(localized: "Copy"),
-                    image: UIImage(systemName: "doc.on.doc")
+                    image: UIImage(systemName: "doc.on.doc"),
+                    attributes: selection == nil ? [.disabled] : []
                 ) { _ in
+                    guard let selection else { return }
                     UIPasteboard.general.string = selection.selectedText
                 }
             ])
@@ -1251,7 +1278,16 @@ extension BookWebView {
       // The press detector, further down.
       var PRESS_MS = 450;
       var PRESS_SLOP_PX = 12;
-      var PRESS_SETTLE_STEPS = [0, 50, 120, 220, 360];
+      // The window in which a selection that is still forming is looked
+      // for. It used to close after ~750 ms, which is too short on a slow
+      // device: the selection arrived AFTER the watch had given up, the
+      // reader got WebKit's own callout, and that callout has no "Read
+      // from here" in it. The window now runs to ~4.7 s.
+      var PRESS_SETTLE_STEPS = [0, 60, 150, 300, 500, 800, 1200, 1700];
+      // The whole watch window — the sum of the steps above, and the hard
+      // bound on the look-again loop. The harness reads it off the script
+      // so a change here moves with the test.
+      var PRESS_SETTLE_WINDOW_MS = 4710;
       var PRESS_IGNORED_TAGS = {
         A: 1, IMG: 1, SVG: 1, VIDEO: 1, AUDIO: 1, INPUT: 1, TEXTAREA: 1, BUTTON: 1
       };
@@ -1489,11 +1525,22 @@ extension BookWebView {
       var lastReportedKey = '';
       var lastReportedAt = 0;
 
+      // Whether a point sits inside the selection — with a margin, so a
+      // finger on the last line of a paragraph still counts as "on it".
+      function pointInRect(px, py, rect, margin) {
+        return px >= rect.left - margin && px <= rect.right + margin
+            && py >= rect.top - margin && py <= rect.bottom + margin;
+      }
+
       // Reports the live selection. `skipKey` names a selection to leave
       // alone — the one that already existed when the press began (the
-      // press detector below). Returns whether the selection is ours to
-      // answer for — also when the other trigger reported it a moment ago.
-      function reportSelection(skipKey) {
+      // press detector below). `point` is where the finger went down, and
+      // it makes the SAME selection reportable again: a second long press
+      // on a passage that is already selected is a deliberate request, and
+      // skipping it is what made the menu show up only the FIRST time on
+      // a passage. Returns whether the selection is ours to answer for —
+      // also when the other trigger reported it a moment ago.
+      function reportSelection(skipKey, point) {
         var sel = liveSelection();
         if (!sel) { return false; }
         var range = sel.getRangeAt(0);
@@ -1502,7 +1549,12 @@ extension BookWebView {
         var text = String(sel);
         var rect = range.getBoundingClientRect();
         var key = text + '|' + Math.round(rect.left) + ',' + Math.round(rect.top);
-        if (skipKey && key === skipKey) { return false; }
+        if (skipKey && key === skipKey) {
+          // The same selection as before. It is still reported when the
+          // finger went down ON it.
+          var onIt = point && pointInRect(point.x, point.y, rect, 24);
+          if (!onIt) { return false; }
+        }
         var now = Date.now();
         if (key === lastReportedKey && now - lastReportedAt < DUPLICATE_WINDOW_MS) { return true; }
         lastReportedKey = key;
@@ -1544,16 +1596,20 @@ extension BookWebView {
       // system's own long press does.
       var watchTimer = null;
 
-      function watchForSelection(skipKey) {
+      function watchForSelection(skipKey, point) {
         if (watchTimer) { clearTimeout(watchTimer); }
         var steps = PRESS_SETTLE_STEPS.slice();
+        var spent = 0;
         (function step() {
           if (!steps.length) { watchTimer = null; return; }
+          var delay = steps.shift();
+          spent += delay;
           watchTimer = setTimeout(function () {
             watchTimer = null;
-            if (reportSelection(skipKey)) { return; }
+            if (reportSelection(skipKey, point)) { return; }
+            if (spent >= PRESS_SETTLE_WINDOW_MS) { watchTimer = null; return; }
             step();
-          }, steps.shift());
+          }, delay);
         })();
       }
 
@@ -1565,12 +1621,12 @@ extension BookWebView {
         // The press landed on a link: its menu survives, whatever is
         // selected elsewhere on the page.
         if (insideLink(event.target)) { return; }
-        if (reportSelection('')) {
+        if (reportSelection('', null)) {
           event.preventDefault();
           return;
         }
         // No selection yet — it may be a beat behind the event.
-        watchForSelection('');
+        watchForSelection('', null);
       }, true);
 
       // --- trigger 2: the press itself ----------------------------------------
@@ -1613,9 +1669,25 @@ extension BookWebView {
         p.timer = setTimeout(function () {
           p.timer = null;
           if (press !== p || p.moved) { return; }
-          watchForSelection(p.skipKey);
+          watchForSelection(p.skipKey, { x: p.x, y: p.y });
         }, PRESS_MS);
       }, { passive: true });
+
+      // --- trigger 3: the selection itself -------------------------------------
+      // A selection that appears WHILE a press is being held is reported the
+      // moment it exists, instead of on the next tick of the watch. The
+      // watch polls; this is the event that says "it is ready now", and it
+      // is what makes the menu appear the same way on a fast phone and on
+      // a slow one (LiveContainer), where the selection can take a while
+      // to settle.
+      //
+      // A MOVED press is not a press: dragging the handles (or a drag
+      // select) must not raise the menu on every selection change.
+      document.addEventListener('selectionchange', function () {
+        var p = press;
+        if (!p || p.moved) { return; }
+        reportSelection(p.skipKey, { x: p.x, y: p.y });
+      });
 
       document.addEventListener('touchmove', function (event) {
         var p = press;
