@@ -74,6 +74,7 @@ struct MarkdownProseTextView: UIViewRepresentable {
         context.coordinator.lastBlocks = blocks
         context.coordinator.lastStyle = style
         context.coordinator.lastAccent = accent
+        context.coordinator.invalidateMeasurement()
         tv.attributedText = document.attributed
         return tv
     }
@@ -94,6 +95,8 @@ struct MarkdownProseTextView: UIViewRepresentable {
             context.coordinator.lastBlocks = blocks
             context.coordinator.lastStyle = style
             context.coordinator.lastAccent = accent
+            // New content — the cached height belongs to the old text.
+            context.coordinator.invalidateMeasurement()
             // A new attributed string drops the selection — the reader's
             // highlighted passage vanished on a theme change, which reads as
             // "the selection is broken". The range is kept and restored.
@@ -112,6 +115,15 @@ struct MarkdownProseTextView: UIViewRepresentable {
     /// height measured for the wrong line length clips the last line.
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
+        let coordinator = context.coordinator
+        // The measurement is CACHED per width. Measuring means laying the
+        // text out in TextKit, and SwiftUI asks for the size on every
+        // layout pass — for a long note that is the difference between a
+        // smooth scroll and a stuttering one. The cache is dropped when
+        // the content, the metrics or the accent change.
+        if coordinator.measuredHeight > 0, abs(coordinator.measuredWidth - width) < 0.5 {
+            return CGSize(width: width, height: coordinator.measuredHeight)
+        }
         let container = uiView.textContainer
         // Measure with an unbounded height: the container's height would
         // otherwise clip the layout and the last line would be missing from
@@ -127,6 +139,8 @@ struct MarkdownProseTextView: UIViewRepresentable {
         // point content size, and that leaks into the selection and the
         // scroll geometry.
         container.size = CGSize(width: width, height: height)
+        coordinator.measuredWidth = width
+        coordinator.measuredHeight = height
         return CGSize(width: width, height: height)
     }
 
@@ -140,8 +154,19 @@ struct MarkdownProseTextView: UIViewRepresentable {
         /// The accent the current document was built with — the theme can
         /// change it under the preview, and the links/maths are tinted.
         var lastAccent: UIColor = .label
+        /// The last measured height and the width it was measured at. The
+        /// measurement is a full TextKit layout, so it is done once per
+        /// width and reused until the content changes.
+        var measuredWidth: CGFloat = 0
+        var measuredHeight: CGFloat = 0
 
         init(_ parent: MarkdownProseTextView) { self.parent = parent }
+
+        /// The cached height belongs to the old content — drop it.
+        func invalidateMeasurement() {
+            measuredWidth = 0
+            measuredHeight = 0
+        }
 
         /// "Read from here" rides the SAME native edit menu as Copy — the
         /// item is APPENDED to the system's suggested actions, never

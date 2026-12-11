@@ -23,7 +23,7 @@ public enum MarkdownText {
 
     // MARK: - Public models
 
-    public enum MarkdownBlock: Equatable {
+    public enum MarkdownBlock: Equatable, Sendable {
         case heading(level: Int, text: String, spans: [StyledSpan])
         /// Single line breaks are CONTENT here (notes semantics — a soft
         /// break is how people write lists of lines; GFM would render it as

@@ -50,16 +50,54 @@ struct MarkdownPreviewView: View {
     private var tableRowSpacing: CGFloat { ReaderSpacing.tableRow * theme.readerTableSpacing }
     private var tableCellPadding: CGFloat { ReaderSpacing.tableCell * theme.readerTableSpacing }
 
-    /// Cache so a body re-render (zoom state, theme tick, sheet state) doesn't
-    /// re-parse the whole note. Recomputed only when `markdown` changes.
-    @State private var parsedCache: (source: String, blocks: [MarkdownText.MarkdownBlock])?
+    /// The parsed note and its RENDER PLAN, built OFF the main thread.
+    ///
+    /// The old code parsed the markdown on the main thread — TWICE: once
+    /// in `refreshCaches` and once more in the `blocks` getter, which ran
+    /// on EVERY body evaluation (a theme tick, an image load, a scroll
+    /// state change…). A large note therefore re-parsed itself
+    /// continuously, which is what made big notes slow to scroll, and
+    /// what took the app down in LiveContainer. The parse now happens
+    /// once, off the main thread, and the body only reads the plan.
+    @State private var parsed: ParsedNote?
+    /// Guards against a stale parse landing after a newer one: every
+    /// refresh takes a number, and only the newest may write the state.
+    @State private var parseGeneration: Int = 0
     /// Local image target → pre-resolved on-disk URL, built off-main so the
     /// first render never does thumbnail I/O inside the view body.
     @State private var resolvedImages: [String: URL] = [:]
 
-    private var blocks: [MarkdownText.MarkdownBlock] {
-        if let cache = parsedCache, cache.source == markdown { return cache.blocks }
-        return MarkdownText.blocks(markdown)
+    /// The note as the body draws it: the blocks, and the items (prose
+    /// groups and single blocks) they were grouped into.
+    struct ParsedNote {
+        let source: String
+        let items: [RenderedItem]
+    }
+
+    /// What the preview renders, in reading order: a GROUP of prose blocks
+    /// (one native text view) or a single block that keeps its own
+    /// renderer.
+    enum RenderedItem {
+        case prose([MarkdownText.MarkdownBlock])
+        case block(MarkdownText.MarkdownBlock)
+    }
+
+    /// How many characters of prose go into ONE native text view.
+    ///
+    /// A text view lays out its WHOLE content as soon as it is on
+    /// screen — a 200 000-character note in a single view is one TextKit
+    /// layout of tens of thousands of lines, and the memory that goes
+    /// with it is what crashed the app under LiveContainer. Chunks keep
+    /// every layout small, and the lazy stack then only materialises the
+    /// chunks near the screen. The chunk boundary falls on a block
+    /// boundary, so no paragraph is split in half.
+    static let maxProseChunkChars = 4_000
+
+    /// The items the body draws — the cached plan, never a re-grouping
+    /// of the blocks on every evaluation.
+    private var items: [RenderedItem] {
+        guard let parsed, parsed.source == markdown else { return [] }
+        return parsed.items
     }
 
     private var parsedNoteId: UUID { envNoteId ?? UUID() }
@@ -72,14 +110,26 @@ struct MarkdownPreviewView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(renderedItems.enumerated()), id: \.offset) { _, item in
+            // LAZY: only the items near the screen are built. With one
+            // item per block the whole note used to be materialised at
+            // once — for a large note that is the whole note's view tree
+            // AND its whole text laid out, which is what made scrolling
+            // stutter and, in LiveContainer, crash the app.
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     switch item {
                     case .prose(let group):
                         proseView(group)
                     case .block(let block):
                         blockView(block)
                     }
+                }
+                // The parse is off the main thread, so for a moment there
+                // is nothing to draw. Say so instead of showing an empty
+                // page. (An EMPTY note is not "preparing" — it has
+                // nothing to show and says so below.)
+                if parsed?.source != markdown {
+                    parsingPlaceholder
                 }
             }
             .padding(.horizontal, 16)
@@ -113,16 +163,45 @@ struct MarkdownPreviewView: View {
         }
     }
 
-    /// Parse + resolve images once per markdown change. Parsing happens
-    /// synchronously (needed for this render) but only when the source
-    /// changed; thumbnail/stat resolution goes off the main thread.
-    private func refreshCaches() {
-        if parsedCache?.source != markdown {
-            parsedCache = (markdown, MarkdownText.blocks(markdown))
+    /// Shown while the note is being parsed off the main thread.
+    private var parsingPlaceholder: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+            Text("Preparing…")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-        let targets = collectImageTargets(from: parsedCache?.blocks ?? [])
+        .padding(.top, 24)
+    }
+
+    /// Parse the note OFF the main thread and resolve its images.
+    ///
+    /// The parse is the expensive part of opening a large note (cmark over
+    /// the whole document), so it never runs on the main thread any more.
+    /// The plan it produces — the blocks, grouped into bounded prose
+    /// chunks — is what the body draws.
+    private func refreshCaches() {
+        let source = markdown
+        parseGeneration &+= 1
+        let generation = parseGeneration
         let noteId = parsedNoteId
         let realNoteId = envNoteId
+        Task.detached(priority: .userInitiated) {
+            let blocks = MarkdownText.blocks(source)
+            let items = Self.makeRenderPlan(blocks)
+            let targets = Self.collectImageTargets(from: blocks)
+            await MainActor.run {
+                // A newer parse has already landed: this one is stale.
+                guard generation == parseGeneration else { return }
+                parsed = ParsedNote(source: source, items: items)
+                resolveImages(targets, noteId: noteId, realNoteId: realNoteId)
+            }
+        }
+    }
+
+    /// The image targets of the note, resolved off the main thread, and
+    /// the web images indexed against the note.
+    private func resolveImages(_ targets: [String], noteId: UUID, realNoteId: UUID?) {
         let remoteTargets = targets.filter { NoteImageStore.parseLocalTarget($0) == nil }
         Task.detached(priority: .userInitiated) {
             var map: [String: URL] = [:]
@@ -161,7 +240,7 @@ struct MarkdownPreviewView: View {
     /// never registered against its note, so deleting that note left its
     /// bytes in the gallery. The local resolution loop below filters for
     /// itself now.
-    private func collectImageTargets(from blocks: [MarkdownText.MarkdownBlock]) -> [String] {
+    private static func collectImageTargets(from blocks: [MarkdownText.MarkdownBlock]) -> [String] {
         var out: [String] = []
         for block in blocks {
             switch block {
@@ -181,30 +260,37 @@ struct MarkdownPreviewView: View {
 
     // MARK: - Blocks
 
-    /// What the preview renders, in reading order: a GROUP of prose blocks
-    /// (one native text view) or a single block that keeps its own
-    /// renderer.
+    /// The render plan: the blocks grouped into what the body draws.
     ///
     /// The grouping is what keeps the view count BOUNDED: a note with two
     /// hundred paragraphs is two hundred paragraphs in ONE text view, not
-    /// two hundred views.
-    private enum RenderedItem {
-        case prose([MarkdownText.MarkdownBlock])
-        case block(MarkdownText.MarkdownBlock)
-    }
-
-    private var renderedItems: [RenderedItem] {
+    /// two hundred views. The chunking is what keeps the text view's
+    /// CONTENT bounded: a prose group never grows past
+    /// `maxProseChunkChars`, so no text view ever holds a whole huge
+    /// note (see the constant for why that matters).
+    static func makeRenderPlan(_ blocks: [MarkdownText.MarkdownBlock]) -> [RenderedItem] {
         var items: [RenderedItem] = []
         var group: [MarkdownText.MarkdownBlock] = []
+        var groupChars = 0
         func flush() {
             if !group.isEmpty {
                 items.append(.prose(group))
                 group = []
+                groupChars = 0
             }
         }
         for block in blocks {
-            if Self.isProse(block) {
+            if isProse(block) {
+                let length = estimatedLength(of: block)
+                // The chunk closes BEFORE the block that would overflow it,
+                // so a chunk never holds more than the cap (a single
+                // oversized paragraph is its own chunk — it cannot be
+                // split without cutting a sentence in half).
+                if groupChars > 0, groupChars + length > maxProseChunkChars {
+                    flush()
+                }
                 group.append(block)
+                groupChars += length
             } else {
                 flush()
                 items.append(.block(block))
@@ -212,6 +298,30 @@ struct MarkdownPreviewView: View {
         }
         flush()
         return items
+    }
+
+    /// How many characters a block contributes — the measure the chunking
+    /// uses. It counts the SPANS (the text the reader sees), not the
+    /// markdown source.
+    static func estimatedLength(of block: MarkdownText.MarkdownBlock) -> Int {
+        switch block {
+        case .heading(_, _, let spans), .paragraph(_, let spans), .quote(_, let spans):
+            return spans.reduce(0) { $0 + $1.text.count }
+        case .bulletList(let items), .orderedList(let items):
+            return items.reduce(0) { $0 + $1.text.count }
+        case .code(_, let text):
+            return text.count
+        case .image(_, let url):
+            return url.count
+        case .table(let headers, let rows):
+            let headerChars = headers.reduce(0) { $0 + $1.reduce(0) { $0 + $1.text.count } }
+            let rowChars = rows.reduce(0) { $0 + $1.reduce(0) { $0 + $1.reduce(0) { $0 + $1.text.count } } }
+            return headerChars + rowChars
+        case .math(let display, _):
+            return display.count
+        case .divider:
+            return 0
+        }
     }
 
     /// Whether a block belongs in the native prose text view.
