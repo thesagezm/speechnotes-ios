@@ -2,6 +2,22 @@ import SpeechLogic
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// What a book card pushes onto the navigation stack: the book's
+/// IMMUTABLE id, and nothing else.
+///
+/// The `Book` struct itself was the navigation value before, and it is
+/// `Hashable` over EVERY field it owns — the reading position, the
+/// last-opened stamp, the TOC, the spine, the chapter tables. All of
+/// those change WHILE the reader is open (`markOpened`, `updatePosition`,
+/// the backfill passes), so the hash of a pushed value could change
+/// between the tap and the push. A navigation path whose element's hash
+/// moves is a path SwiftUI can no longer match — that is how a tap on
+/// one book could open a different one. The id never changes, and the
+/// reader looks the book up by it.
+private struct BookRoute: Hashable {
+    let id: UUID
+}
+
 /// Books tab (v1.4.2): the ebook library. Import via the Files picker or
 /// Open-In; delete via context menu; tap opens the format's reader (epub.js
 /// webview for EPUB, PDFKit for PDF).
@@ -74,7 +90,7 @@ struct BooksView: View {
     @State private var searchText = ""
     @State private var showingRecycleBin = false
     /// Pushed reader — set by the mini-player's book jump.
-    @State private var path: [Book] = []
+    @State private var path: [BookRoute] = []
 
     /// Search over title/author; empty query = the whole shelf.
     private var visibleBooks: [Book] {
@@ -141,15 +157,23 @@ struct BooksView: View {
             ) { result in
                 handleImportResult(result)
             }
-            .navigationDestination(for: Book.self) { book in
-                switch book.format {
-                // A native document opens in the same reader as an EPUB —
-                // BookWebView swaps the epub.js shell for the document's own
-                // pages; the chrome, TOC, position and TTS wiring are shared.
-                case .epub, .document: BookReaderView(book: book, store: store)
-                case .pdf: BookPDFReaderView(book: book, store: store)
-                case .audio: BookAudioReaderView(book: book, store: store)
-                case .slides: BookSlidesView(book: book, store: store)
+            .navigationDestination(for: BookRoute.self) { route in
+                // The book is looked up BY ID at the moment the destination
+                // is built, so the reader always opens the book the card
+                // was — even when the shelf re-sorted or the manifest was
+                // rewritten while the tap was on its way.
+                if let book = store.books.first(where: { $0.id == route.id }) {
+                    switch book.format {
+                    // A native document opens in the same reader as an EPUB —
+                    // BookWebView swaps the epub.js shell for the document's own
+                    // pages; the chrome, TOC, position and TTS wiring are shared.
+                    case .epub, .document: BookReaderView(book: book, store: store)
+                    case .pdf: BookPDFReaderView(book: book, store: store)
+                    case .audio: BookAudioReaderView(book: book, store: store)
+                    case .slides: BookSlidesView(book: book, store: store)
+                    }
+                } else {
+                    missingBook
                 }
             }
             .navigationDestination(isPresented: $showingRecycleBin) {
@@ -226,7 +250,7 @@ struct BooksView: View {
                     spacing: 20
                 ) {
                     ForEach(visibleBooks) { book in
-                        NavigationLink(value: book) {
+                        NavigationLink(value: BookRoute(id: book.id)) {
                             BookGridCard(book: book)
                         }
                         .buttonStyle(.plain)
@@ -290,6 +314,23 @@ struct BooksView: View {
         .padding(32)
     }
 
+    /// The shelf card was tapped but the book is gone (deleted while the
+    /// tap was on its way). Say so instead of opening a blank reader.
+    private var missingBook: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "book.closed")
+                .font(.system(size: 40))
+                .foregroundStyle(.secondary)
+            Text("This book is no longer on the shelf")
+                .font(.headline)
+            Text("It may have been deleted from another screen.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(32)
+    }
+
     private var importingOverlay: some View {
         ZStack {
             Color.black.opacity(0.15).ignoresSafeArea()
@@ -333,10 +374,10 @@ struct BooksView: View {
 
     private func consumeBookJump(_ idString: String) {
         guard let id = UUID(uuidString: idString),
-              let book = store.books.first(where: { $0.id == id }) else { return }
+              store.books.contains(where: { $0.id == id }) else { return }
         // Replace the path wholesale: the reader must be ON TOP when the
         // user lands, not one more card deep in an old stack.
-        path = [book]
+        path = [BookRoute(id: id)]
     }
 
     private func handleImportResult(_ result: Result<[URL], Error>) {

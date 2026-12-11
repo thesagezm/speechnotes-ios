@@ -355,13 +355,28 @@ final class BooksStore: ObservableObject {
                   let book = try? JSONDecoder().decode(Book.self, from: data) else { continue }
             shelf.append(book)
         }
-        allBooks = shelf.sorted {
-            ($0.lastOpenedAt ?? $0.addedAt) > ($1.lastOpenedAt ?? $1.addedAt)
-        }
+        allBooks = shelf.sorted(by: Self.shelfOrder)
         books = allBooks.filter { !$0.isDeleted }
         pruneExpiredBooks()
         backfillMissingBooks(maxAudioBooks: 2)
         migrateLegacyDocumentBooksToFoliate()
+    }
+
+    /// The shelf's order: most recently opened first, then most recently
+    /// added, and — for books that tie on both — by title and then by id.
+    ///
+    /// The tie-break is not decoration. `Array.sorted` is NOT stable, so
+    /// a comparator that only looks at the date lets two books that share
+    /// a date swap places from one refresh to the next — and the shelf
+    /// grid re-sorts UNDER the reader's finger. A deterministic order
+    /// means the card the finger lands on is the card the finger aimed
+    /// at.
+    static func shelfOrder(_ lhs: Book, _ rhs: Book) -> Bool {
+        let leftKey = lhs.lastOpenedAt ?? lhs.addedAt
+        let rightKey = rhs.lastOpenedAt ?? rhs.addedAt
+        if leftKey != rightKey { return leftKey > rightKey }
+        if lhs.title != rhs.title { return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending }
+        return lhs.id.uuidString < rhs.id.uuidString
     }
 
     /// One backfill pass per launch: PDFs/EPUBs imported before covers,
@@ -1736,9 +1751,7 @@ final class BooksStore: ObservableObject {
         var restored = book
         restored.deletedAt = nil
         allBooks[idx] = restored
-        books = allBooks.filter { !$0.isDeleted }.sorted {
-            ($0.lastOpenedAt ?? $0.addedAt) > ($1.lastOpenedAt ?? $1.addedAt)
-        }
+        books = allBooks.filter { !$0.isDeleted }.sorted(by: Self.shelfOrder)
         save(restored)
     }
 
