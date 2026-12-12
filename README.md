@@ -72,9 +72,15 @@ Work in progress — not a release yet; this is the device-test build.
   with the URL; it now retries a transient failure once and falls back to
   rendering the page in a web view — the path that was unreachable for
   exactly the pages it exists for.
-- **Large notes scroll.** The preview parses the note off the main
-  thread, draws it in bounded chunks and measures each chunk once, so a
-  very long note no longer stutters or takes the app down.
+- **The import waits for the page, not for a clock.** A page that is slow
+  to arrive is read when it has actually arrived and settled, instead of
+  being read three seconds after the navigation began — which is how a
+  whole article came back as an empty note or as half an article. A bot
+  check ("Just a moment…") is waited through if it clears and is never
+  imported as if it were the article.
+- **Large notes scroll.** The preview parses the note once per change,
+  draws it in bounded chunks and measures each chunk once, so a very long
+  note no longer stutters or takes the app down.
 - **The note's edit button is a pencil again.** It was a labelled capsule
   that covered the note's first lines while reading; it is now the icon
   alone, in a corner.
