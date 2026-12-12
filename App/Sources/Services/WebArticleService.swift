@@ -132,7 +132,7 @@ final class WebArticleService {
     private static let renderedCap: TimeInterval = 20
     /// How long a bot-check page is given to clear before it is taken for
     /// a block page and the import gives up on it.
-    private static let interstitialGrace: TimeInterval = 6
+    fileprivate static let interstitialGrace: TimeInterval = 6
     /// Hard bound on one readiness probe (the settle poll). Short on
     /// purpose: a probe is a few statements, and a hung one must not stall
     /// the poll for the length of the extraction bound.
@@ -731,7 +731,9 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
     /// whole feed is what keeps a 100-entry feed an import of seconds
     /// rather than minutes.
     func convert(documents: [ConversionDocument]) async -> [String] {
-        await runUntilSettled(load: { webview in
+        // The outcome does not matter here: the batch conversion needs the
+        // WAIT (a document in view to convert into), not the verdict.
+        _ = await runUntilSettled(load: { webview in
             webview.loadHTMLString(
                 "<html><head><meta charset=\"utf-8\"></head><body></body></html>",
                 baseURL: documents.first?.base
