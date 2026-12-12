@@ -50,28 +50,31 @@ struct MarkdownPreviewView: View {
     private var tableRowSpacing: CGFloat { ReaderSpacing.tableRow * theme.readerTableSpacing }
     private var tableCellPadding: CGFloat { ReaderSpacing.tableCell * theme.readerTableSpacing }
 
-    /// The parsed note and its RENDER PLAN, built OFF the main thread.
+    /// The parsed note and its RENDER PLAN, parsed ONCE per markdown
+    /// change and then read by every later evaluation.
     ///
-    /// The old code parsed the markdown on the main thread — TWICE: once
-    /// in `refreshCaches` and once more in the `blocks` getter, which ran
-    /// on EVERY body evaluation (a theme tick, an image load, a scroll
-    /// state change…). A large note therefore re-parsed itself
-    /// continuously, which is what made big notes slow to scroll, and
-    /// what took the app down in LiveContainer. The parse now happens
-    /// once, off the main thread, and the body only reads the plan.
-    @State private var parsed: ParsedNote?
-    /// Guards against a stale parse landing after a newer one: every
-    /// refresh takes a number, and only the newest may write the state.
-    @State private var parseGeneration: Int = 0
+    /// A REFERENCE type on purpose: the first evaluation that meets a new
+    /// `markdown` fills it in — synchronously, so the note is on screen at
+    /// the end of that frame — and `refreshCaches` and every later body
+    /// read the same plan. That is ONE parse per change (the build before
+    /// this round parsed once in the body and again in
+    /// `refreshCaches`).
+    ///
+    /// It stays synchronous. The build that parsed this on a detached task
+    /// behind a "Preparing…" placeholder came back from the device as a
+    /// preview that stayed on the placeholder and an app that lagged all
+    /// over; nothing about getting text on screen depends on a background
+    /// task landing any more.
+    @State private var plan = RenderPlan()
     /// Local image target → pre-resolved on-disk URL, built off-main so the
     /// first render never does thumbnail I/O inside the view body.
     @State private var resolvedImages: [String: URL] = [:]
 
-    /// The note as the body draws it: the blocks, and the items (prose
-    /// groups and single blocks) they were grouped into.
-    struct ParsedNote {
-        let source: String
-        let items: [RenderedItem]
+    private final class RenderPlan {
+        /// The markdown the plan was built from — nil until the first parse.
+        var source: String?
+        var items: [RenderedItem] = []
+        var imageTargets: [String] = []
     }
 
     /// What the preview renders, in reading order: a GROUP of prose blocks
@@ -84,20 +87,30 @@ struct MarkdownPreviewView: View {
 
     /// How many characters of prose go into ONE native text view.
     ///
-    /// A text view lays out its WHOLE content as soon as it is on
-    /// screen — a 200 000-character note in a single view is one TextKit
-    /// layout of tens of thousands of lines, and the memory that goes
-    /// with it is what crashed the app under LiveContainer. Chunks keep
-    /// every layout small, and the lazy stack then only materialises the
-    /// chunks near the screen. The chunk boundary falls on a block
-    /// boundary, so no paragraph is split in half.
-    static let maxProseChunkChars = 4_000
+    /// This only matters for LONG notes: a note with less prose than this
+    /// is one text view, as it always was. Past it the prose is cut at a
+    /// block boundary (never inside a paragraph), so no single text view
+    /// grows to tens of thousands of points — which is what the biggest
+    /// notes had before this round, in the build whose device report was
+    /// "large notes are slow to scroll and some crash the app under
+    /// LiveContainer". Whether the height itself is the cause has not been
+    /// measured; this bounds it regardless.
+    ///
+    /// The cost, stated plainly: a selection cannot cross a boundary, so a
+    /// drag-selection in a very long note stops after this many characters
+    /// (several screens' worth — past where a reader drags handles).
+    static let maxProseChunkChars = 12_000
 
-    /// The items the body draws — the cached plan, never a re-grouping
-    /// of the blocks on every evaluation.
+    /// The items the body draws. A new `markdown` is parsed HERE, once;
+    /// every later evaluation for the same markdown reads the plan.
     private var items: [RenderedItem] {
-        guard let parsed, parsed.source == markdown else { return [] }
-        return parsed.items
+        if plan.source != markdown {
+            let blocks = MarkdownText.blocks(markdown)
+            plan.source = markdown
+            plan.items = Self.makeRenderPlan(blocks)
+            plan.imageTargets = Self.collectImageTargets(from: blocks)
+        }
+        return plan.items
     }
 
     private var parsedNoteId: UUID { envNoteId ?? UUID() }
@@ -110,12 +123,13 @@ struct MarkdownPreviewView: View {
 
     var body: some View {
         ScrollView {
-            // LAZY: only the items near the screen are built. With one
-            // item per block the whole note used to be materialised at
-            // once — for a large note that is the whole note's view tree
-            // AND its whole text laid out, which is what made scrolling
-            // stutter and, in LiveContainer, crash the app.
-            LazyVStack(alignment: .leading, spacing: 0) {
+            // A PLAIN stack — the structure every build before this round
+            // rendered notes with: everything is built once, up front, and
+            // stays put. The build that swapped this for a lazy stack came
+            // back from the device as "text selection in notes … worse than
+            // the previous build" and "the app has become painfully slow
+            // and laggy"; a plain stack is what is known to work.
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     switch item {
                     case .prose(let group):
@@ -123,13 +137,6 @@ struct MarkdownPreviewView: View {
                     case .block(let block):
                         blockView(block)
                     }
-                }
-                // The parse is off the main thread, so for a moment there
-                // is nothing to draw. Say so instead of showing an empty
-                // page. (An EMPTY note is not "preparing" — it has
-                // nothing to show and says so below.)
-                if parsed?.source != markdown {
-                    parsingPlaceholder
                 }
             }
             .padding(.horizontal, 16)
@@ -163,40 +170,17 @@ struct MarkdownPreviewView: View {
         }
     }
 
-    /// Shown while the note is being parsed off the main thread.
-    private var parsingPlaceholder: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-            Text("Preparing…")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.top, 24)
-    }
-
-    /// Parse the note OFF the main thread and resolve its images.
-    ///
-    /// The parse is the expensive part of opening a large note (cmark over
-    /// the whole document), so it never runs on the main thread any more.
-    /// The plan it produces — the blocks, grouped into bounded prose
-    /// chunks — is what the body draws.
+    /// Resolve the note's images — once per markdown change, and once per
+    /// appearance. The plan itself is `items`'s to parse, once; this only
+    /// reads its image targets. (`_ = items` and not a bare read of the
+    /// plan: a refresh that arrives before any evaluation for the new
+    /// markdown must still see the NEW note's images.)
     private func refreshCaches() {
-        let source = markdown
-        parseGeneration &+= 1
-        let generation = parseGeneration
+        _ = items
+        let targets = plan.imageTargets
         let noteId = parsedNoteId
         let realNoteId = envNoteId
-        Task.detached(priority: .userInitiated) {
-            let blocks = MarkdownText.blocks(source)
-            let items = Self.makeRenderPlan(blocks)
-            let targets = Self.collectImageTargets(from: blocks)
-            await MainActor.run {
-                // A newer parse has already landed: this one is stale.
-                guard generation == parseGeneration else { return }
-                parsed = ParsedNote(source: source, items: items)
-                resolveImages(targets, noteId: noteId, realNoteId: realNoteId)
-            }
-        }
+        resolveImages(targets, noteId: noteId, realNoteId: realNoteId)
     }
 
     /// The image targets of the note, resolved off the main thread, and
@@ -264,10 +248,9 @@ struct MarkdownPreviewView: View {
     ///
     /// The grouping is what keeps the view count BOUNDED: a note with two
     /// hundred paragraphs is two hundred paragraphs in ONE text view, not
-    /// two hundred views. The chunking is what keeps the text view's
-    /// CONTENT bounded: a prose group never grows past
-    /// `maxProseChunkChars`, so no text view ever holds a whole huge
-    /// note (see the constant for why that matters).
+    /// two hundred views. Only a prose group that would outgrow
+    /// `maxProseChunkChars` is cut — at a block boundary — so no text view
+    /// holds a whole huge note (see the constant for what that costs).
     static func makeRenderPlan(_ blocks: [MarkdownText.MarkdownBlock]) -> [RenderedItem] {
         var items: [RenderedItem] = []
         var group: [MarkdownText.MarkdownBlock] = []

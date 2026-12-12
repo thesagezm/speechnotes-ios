@@ -118,8 +118,9 @@ struct MarkdownProseTextView: UIViewRepresentable {
         let coordinator = context.coordinator
         // The measurement is CACHED per width. Measuring means laying the
         // text out in TextKit, and SwiftUI asks for the size on every
-        // layout pass — for a long note that is the difference between a
-        // smooth scroll and a stuttering one. The cache is dropped when
+        // layout pass — so without the cache every layout pass (a chrome
+        // toggle, a rotation, an image landing, a theme tick) laid the
+        // text view's whole content out again. The cache is dropped when
         // the content, the metrics or the accent change.
         if coordinator.measuredHeight > 0, abs(coordinator.measuredWidth - width) < 0.5 {
             return CGSize(width: width, height: coordinator.measuredHeight)
