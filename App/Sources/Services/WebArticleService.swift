@@ -2,6 +2,16 @@ import Foundation
 import WebKit
 import SpeechLogic
 
+private extension String {
+    /// The web view's OWN empty document: the page a real navigation
+    /// starts from, and the only document a `loadHTMLString` without a
+    /// base URL ever has.
+    var isBlankDocument: Bool {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty || trimmed == "about:blank"
+    }
+}
+
 /// One extracted web article — what a shared URL becomes before it lands
 /// in a note. `route` names the pass that produced it, for the log and the
 /// import toast.
@@ -107,13 +117,26 @@ final class WebArticleService {
     fileprivate static let maxPageBytes = 3 * 1024 * 1024
     fileprivate static let maxTextChars = 200_000
 
-    /// Settle windows: after the last navigation event, how long to let
-    /// page JS keep working before extracting. They are SHORT on purpose —
-    /// the old windows (2.5 s quiet, 20 s cap) were sized for the bypass
-    /// pass, whose reloads had to be waited out. Without it, a plain
-    /// article is ready long before the window closes.
+    /// Settle windows: how long a PARSED page is given for its own scripts
+    /// before it is read, and the hard stop for a pass. WHEN a page is
+    /// ready is not a clock's call — that is ArticleSettle's (in the
+    /// package, with its tests); the clocks only bound what a page cannot
+    /// report about itself.
+    ///
+    /// The cap is longer for a real navigation than for HTML already in
+    /// hand: a first byte can take seconds to arrive (measured,
+    /// 2026-12-12: 6 s and 13 s for two magazine pages), and a bot check
+    /// needs a few seconds to clear.
     private static let settleQuiet: TimeInterval = 1.5
     private static let settleCap: TimeInterval = 10
+    private static let renderedCap: TimeInterval = 20
+    /// How long a bot-check page is given to clear before it is taken for
+    /// a block page and the import gives up on it.
+    private static let interstitialGrace: TimeInterval = 6
+    /// Hard bound on one readiness probe (the settle poll). Short on
+    /// purpose: a probe is a few statements, and a hung one must not stall
+    /// the poll for the length of the extraction bound.
+    fileprivate static let probeTimeout: TimeInterval = 2
     /// The batch conversion (a feed's entry bodies) loads a blank page and
     /// runs one JS call: it needs a shorter window than a real navigation.
     private static let conversionQuiet: TimeInterval = 0.8
@@ -173,9 +196,15 @@ final class WebArticleService {
         // old code returned nil the moment the fetch failed, so the
         // rendered pass was unreachable and the reader got the bare
         // link instead of the article. The fallback now runs for a
-        // failed fetch as well as for a page Readability could not
+        // refused fetch as well as for a page Readability could not
         // read.
-        let fetched = await fetch(url)
+        //
+        // NOT for a server that never answered. A web view would wait on
+        // it for the same nothing, only for longer: this is the one
+        // failure that is given up on here, at the fetch's own timeout.
+        let outcome = await fetch(url)
+        if case .silent = outcome { return nil }
+        let fetched = outcome.page
 
         // FEED-FIRST: a feed is a feed, never a page to scrape. The
         // content type is the first signal, the first bytes the fallback
@@ -410,7 +439,24 @@ final class WebArticleService {
         let contentType: String?
     }
 
-    private func fetch(_ url: URL) async -> FetchedPage? {
+    /// What the direct fetch came to, and what a failure means for the
+    /// pass after it.
+    private enum Fetched {
+        case page(FetchedPage)
+        /// Refused or dropped: the RENDERED pass may still get the page.
+        case refused
+        /// No answer at all before the timeout. A web view would wait on
+        /// the same server for the same nothing, only for longer — the
+        /// import gives up here.
+        case silent
+
+        var page: FetchedPage? {
+            if case .page(let page) = self { return page }
+            return nil
+        }
+    }
+
+    private func fetch(_ url: URL) async -> Fetched {
         // The reader used to have to press "import" AGAIN for the page
         // that failed the first time — the importer saved the bare link
         // and stopped. A page that refuses one plain request often
@@ -420,27 +466,32 @@ final class WebArticleService {
         for attempt in 1...2 {
             switch await fetchOnce(url) {
             case .page(let page):
-                return page
+                return .page(page)
+            case .silent(let reason):
+                Log.shared.error("WebArticle: fetch \(reason) — \(url.absoluteString)")
+                return .silent
             case .transient(let reason):
                 Log.shared.error("WebArticle: fetch \(reason) — \(url.absoluteString)")
-                guard attempt == 1 else { return nil }
+                guard attempt == 1 else { return .refused }
                 // A short beat: a rate limiter needs a moment before it
                 // serves the same URL again.
                 try? await Task.sleep(nanoseconds: 500_000_000)
             case .permanent(let reason):
                 Log.shared.error("WebArticle: fetch \(reason) — \(url.absoluteString)")
-                return nil
+                return .refused
             }
         }
-        return nil
+        return .refused
     }
 
     /// One direct request. The outcome says whether a retry could help.
     private enum FetchOutcome {
         case page(FetchedPage)
-        /// A dropped connection, a timeout, or a status a second try
-        /// can plausibly get past (429, 5xx).
+        /// A dropped connection, or a status a second try can plausibly
+        /// get past (429, 5xx).
         case transient(String)
+        /// No response at all before the request timeout.
+        case silent(String)
         /// A status no retry changes (404, 403, 410 …).
         case permanent(String)
     }
@@ -448,7 +499,13 @@ final class WebArticleService {
     private func fetchOnce(_ url: URL) async -> FetchOutcome {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
-        guard let (data, response) = try? await fetchSession.data(for: request) else {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await fetchSession.data(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            return .silent("timed out")
+        } catch {
             return .transient("failed")
         }
         guard let http = response as? HTTPURLResponse else { return .transient("failed") }
@@ -490,10 +547,11 @@ final class WebArticleService {
     }
 
     /// A real navigation — for JS app shells whose article only exists
-    /// after the page runs.
+    /// after the page runs, and for the pages the plain fetch could not
+    /// get. It gets the longer cap: it waits for a first byte.
     private func render(url: URL) async -> WebArticle? {
         let pass = await MainActor.run {
-            HeadlessArticlePass(quiet: Self.settleQuiet, cap: Self.settleCap)
+            HeadlessArticlePass(quiet: Self.settleQuiet, cap: Self.renderedCap)
         }
         return await pass.extract(
             load: { webview in
@@ -553,23 +611,45 @@ struct ConversionDocument {
 
 // MARK: - Headless webview pass
 
+/// What one bounded JS call came to.
+private enum EvalOutcome {
+    case value(Any?, Error?)
+    case timedOut
+}
+
+/// Resume-exactly-once guard: WebKit's callback and the timeout task race
+/// from different threads.
+private final class OnceClaim: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
 /// One offscreen WKWebView, its navigation delegate, and the extraction
 /// scripts. Not a long-lived object: built per pass, torn down when
 /// `extract` returns.
 ///
-/// Settle model: every navigation event (start/finish/fail) bumps
-/// `lastActivity`. The poller declares the page settled `quiet` seconds
-/// after the last event, or at `cap` hard-stops. Extraction then runs
-/// Readability against a CLONE of the live DOM, so the page is not mutated
-/// by the extraction itself.
+/// Settle model: the poller reports every navigation event to
+/// `ArticleSettle` and asks the PAGE what is in view (the readiness
+/// probe); the state machine says when the page may be read — once the
+/// document in view is PARSED and has then had `quiet` seconds for its own
+/// scripts, or at the `cap`. The decision is the machine's (it lives in
+/// the package, with its tests); this class only reports. Extraction then
+/// runs Readability against a CLONE of the live DOM, so the page is not
+/// mutated by the extraction itself.
 private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
 
     private let webView: WKWebView
-    private var lastActivity = Date()
-    private var startedAt = Date()
-    private var didFinishAnyNavigation = false
-    private let quiet: TimeInterval
-    private let cap: TimeInterval
+    /// WHEN the page may be read. Touched on main only, like the webview.
+    private var settle: ArticleSettle
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// The Readability.js source is shared by every pass; load once.
     private static let readabilitySource: String? = {
@@ -594,8 +674,11 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
     }()
 
     init(quiet: TimeInterval, cap: TimeInterval) {
-        self.quiet = quiet
-        self.cap = cap
+        self.settle = ArticleSettle(
+            quiet: quiet,
+            cap: cap,
+            interstitialGrace: WebArticleService.interstitialGrace
+        )
         let config = WKWebViewConfiguration()
         // A fresh jar per pass — no state carried from one import to the
         // next, and no cookie jar the reader did not ask for.
@@ -622,20 +705,17 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
 
     // MARK: Extraction driver
 
-    /// Runs `load`, waits for the page to settle, extracts, and always
+    /// Runs `load`, waits until the page may be read, extracts, and always
     /// tears the pass down. `sourceURL` is the article's real URL
     /// (loadHTMLString leaves webView.url at about:blank).
     func extract(load: (WKWebView) -> Void, route: WebArticle.Route, sourceURL: URL?) async -> WebArticle? {
-        await MainActor.run { load(webView) }
-        startedAt = Date()
-
-        // Settle poll — state is only ever touched on main (delegate
-        // callbacks), so each tick hops over to read it.
-        while true {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if Task.isCancelled { break }
-            let settled = await MainActor.run { self.isSettled() }
-            if settled { break }
+        if await runUntilSettled(load: load, route: route) == .interstitial {
+            // A bot check that did not clear. It is a short page of
+            // challenge copy, and the scorer would otherwise hand it back
+            // as the article ("Just a moment…", 189 characters).
+            Log.shared.info("WebArticle: \(route.rawValue) pass stopped at a bot-check page — \(sourceURL?.absoluteString ?? "")")
+            await MainActor.run { self.tearDown() }
+            return nil
         }
 
         let article = await readabilityExtract(route: route, sourceURL: sourceURL)
@@ -651,19 +731,12 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
     /// whole feed is what keeps a 100-entry feed an import of seconds
     /// rather than minutes.
     func convert(documents: [ConversionDocument]) async -> [String] {
-        await MainActor.run {
-            self.webView.loadHTMLString(
+        await runUntilSettled(load: { webview in
+            webview.loadHTMLString(
                 "<html><head><meta charset=\"utf-8\"></head><body></body></html>",
                 baseURL: documents.first?.base
             )
-        }
-        startedAt = Date()
-        while true {
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            if Task.isCancelled { break }
-            let settled = await MainActor.run { self.isSettled() }
-            if settled { break }
-        }
+        }, route: nil)
         let markdowns = await convertExtract(documents: documents)
         await MainActor.run { self.tearDown() }
         return markdowns
@@ -675,15 +748,130 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
         webView.stopLoading()
     }
 
-    @MainActor private func isSettled() -> Bool {
-        if Date().timeIntervalSince(startedAt) > cap { return true }
-        guard didFinishAnyNavigation else {
-            // Nothing finished yet — keep waiting (within the cap) for the
-            // first paint; a failed provisional load also lands here and
-            // rides out the cap.
-            return Date().timeIntervalSince(lastActivity) > quiet * 2
+    /// Loads the page and polls until `settle` says it may be read. Runs
+    /// on main: the webview, its delegate callbacks and the probe all do.
+    @MainActor private func runUntilSettled(load: (WKWebView) -> Void, route: WebArticle.Route?) async -> ArticleSettle.Outcome {
+        load(webView)
+        settle.start(at: Self.now)
+
+        while true {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if Task.isCancelled { return .capped }
+            // A document has to be in view before the page can be asked.
+            if settle.hasCommittedDocument {
+                settle.probe(await probeDocument(route: route), at: Self.now)
+            }
+            if let outcome = settle.outcome(at: Self.now) { return outcome }
         }
-        return Date().timeIntervalSince(lastActivity) >= quiet
+    }
+
+    // MARK: Readiness
+
+    /// The page probe. It only REPORTS; what the answers mean is
+    /// `ArticleSettle`'s and `InterstitialPage`'s (both in the package).
+    ///
+    /// The marker lives on the window of this document alone, so a
+    /// navigation — a bot check clearing, a redirect — reads as a new
+    /// document. A SHORT page's own text is reported because that is what
+    /// a bot-check page is recognised by; a long page's text is never read
+    /// here (it cannot be one), and script and style text never counts.
+    private static let readinessProbe = """
+    (function () {
+      try {
+        var d = document;
+        var id = window.__snPassDoc;
+        if (!id) {
+          id = String(Date.now()) + '-' + String(Math.random());
+          window.__snPassDoc = id;
+        }
+        var text = '';
+        if (d.body && d.body.getElementsByTagName('*').length < 600) {
+          var walker = d.createTreeWalker(d.body, NodeFilter.SHOW_TEXT);
+          var parts = [], node;
+          while ((node = walker.nextNode())) {
+            var owner = node.parentNode;
+            var name = owner ? String(owner.nodeName).toUpperCase() : '';
+            if (name === 'SCRIPT' || name === 'STYLE' || name === 'NOSCRIPT') { continue; }
+            var value = String(node.nodeValue || '');
+            if (!value.trim()) { continue; }
+            parts.push(value);
+          }
+          text = parts.join(' ').slice(0, 1501);
+        }
+        var root = false;
+        try { root = !!d.querySelector('article, main, [role="main"]'); } catch (e) {}
+        return JSON.stringify({
+          id: id,
+          ready: d.readyState === 'interactive' || d.readyState === 'complete',
+          title: String(d.title || '').slice(0, 120),
+          href: String((d.location && d.location.href) || '').slice(0, 300),
+          text: text,
+          root: root
+        });
+      } catch (e) {
+        return JSON.stringify({ id: '', ready: false, title: '', href: '', text: '', root: false });
+      }
+    })()
+    """
+
+    private struct DocumentProbe: Decodable {
+        let id: String
+        let ready: Bool
+        let title: String
+        let href: String
+        let text: String
+        let root: Bool
+    }
+
+    /// What the page says about the document in view — nil when the probe
+    /// itself failed or hit its bound.
+    ///
+    /// `route` is nil for the batch conversion (a document we wrote
+    /// ourselves) and `.rendered` for a real navigation. A navigation
+    /// begins on the web view's OWN empty document: that document answers
+    /// "parsed" and would let the pass read a blank page as if it were the
+    /// article, so it is not an answer about the page that was asked for.
+    @MainActor private func probeDocument(route: WebArticle.Route?) async -> ArticleSettle.Probe? {
+        guard case .value(let raw, nil) = await evaluate(Self.readinessProbe, bound: WebArticleService.probeTimeout),
+              let json = raw as? String,
+              let data = json.data(using: .utf8),
+              let probe = try? JSONDecoder().decode(DocumentProbe.self, from: data),
+              !probe.id.isEmpty else { return nil }
+        if route == .rendered && probe.href.isBlankDocument { return nil }
+        return ArticleSettle.Probe(
+            document: probe.id,
+            parsed: probe.ready,
+            interstitial: InterstitialPage.isBotCheck(
+                title: probe.title,
+                sample: probe.text,
+                hasArticleRoot: probe.root
+            )
+        )
+    }
+
+    /// One JS call that cannot hang the pipeline.
+    ///
+    /// The race: JS answer vs. the hard bound — and the bound MUST win even
+    /// when the answer never comes. A task-group race would drain the group
+    /// on exit, i.e. wait for the hung JS task itself, so this uses the
+    /// completion-callback form of evaluateJavaScript with a claim-guarded
+    /// continuation: WebKit's completion and the detached timeout both try
+    /// to resume, exactly one of them wins. The late completion of a
+    /// suspended webview is dropped harmlessly — the teardown deallocates
+    /// the webview either way.
+    @MainActor private func evaluate(_ script: String, bound: TimeInterval) async -> EvalOutcome {
+        await withCheckedContinuation { continuation in
+            let claim = OnceClaim()
+            self.webView.evaluateJavaScript(script) { result, error in
+                guard claim.claim() else { return }
+                continuation.resume(returning: .value(result, error))
+            }
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(nanoseconds: UInt64(bound * 1_000_000_000))
+                guard claim.claim() else { return }
+                continuation.resume(returning: .timedOut)
+            }
+        }
     }
 
     // MARK: Readability
@@ -823,43 +1011,7 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
           }
         })()
         """
-        // The race: JS answer vs. the hard bound — and the bound MUST win
-        // even when the answer never comes. A task-group race would drain
-        // the group on exit, i.e. wait for the hung JS task itself, so this
-        // uses the completion-callback form of evaluateJavaScript with a
-        // claim-guarded continuation: WebKit's completion and the detached
-        // timeout both try to resume, exactly one of them wins. The late
-        // completion of a suspended webview is dropped harmlessly — the
-        // teardown below deallocates the webview either way.
-        enum EvalOutcome {
-            case value(Any?, Error?)
-            case timedOut
-        }
-        /// Resume-exactly-once guard: WebKit's callback and the timeout
-        /// task race from different threads.
-        final class OnceClaim: @unchecked Sendable {
-            private let lock = NSLock()
-            private var claimed = false
-            func claim() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if claimed { return false }
-                claimed = true
-                return true
-            }
-        }
-        let outcome: EvalOutcome = await withCheckedContinuation { continuation in
-            let claim = OnceClaim()
-            self.webView.evaluateJavaScript(js) { result, error in
-                guard claim.claim() else { return }
-                continuation.resume(returning: .value(result, error))
-            }
-            Task.detached(priority: .utility) {
-                try? await Task.sleep(nanoseconds: UInt64(WebArticleService.extractionTimeout * 1_000_000_000))
-                guard claim.claim() else { return }
-                continuation.resume(returning: .timedOut)
-            }
-        }
+        let outcome = await evaluate(js, bound: WebArticleService.extractionTimeout)
         guard case .value(let raw, let error) = outcome else {
             Log.shared.info("WebArticle: extraction JS hit the \(Int(WebArticleService.extractionTimeout))s bound — \(route.rawValue) pass")
             return nil
@@ -996,33 +1148,7 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
           }
         })()
         """
-        enum EvalOutcome {
-            case value(Any?, Error?)
-            case timedOut
-        }
-        final class OnceClaim: @unchecked Sendable {
-            private let lock = NSLock()
-            private var claimed = false
-            func claim() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if claimed { return false }
-                claimed = true
-                return true
-            }
-        }
-        let outcome: EvalOutcome = await withCheckedContinuation { continuation in
-            let claim = OnceClaim()
-            self.webView.evaluateJavaScript(js) { result, error in
-                guard claim.claim() else { return }
-                continuation.resume(returning: .value(result, error))
-            }
-            Task.detached(priority: .utility) {
-                try? await Task.sleep(nanoseconds: UInt64(WebArticleService.extractionTimeout * 1_000_000_000))
-                guard claim.claim() else { return }
-                continuation.resume(returning: .timedOut)
-            }
-        }
+        let outcome = await evaluate(js, bound: WebArticleService.extractionTimeout)
         guard case .value(let raw, let error) = outcome else {
             Log.shared.info("WebArticle: batch conversion hit the \(Int(WebArticleService.extractionTimeout))s bound")
             return Array(repeating: "", count: documents.count)
@@ -1078,20 +1204,26 @@ private final class HeadlessArticlePass: NSObject, WKNavigationDelegate {
 
     // MARK: WKNavigationDelegate (main thread, per WebKit)
 
+    // Main-frame navigations only (WebKit sends these for no other frame),
+    // so an ad's iframe cannot look like the page going somewhere else.
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        lastActivity = Date()
+        settle.navigate(.started, at: Self.now)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        settle.navigate(.committed, at: Self.now)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        lastActivity = Date()
-        didFinishAnyNavigation = true
+        settle.navigate(.finished, at: Self.now)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        lastActivity = Date()
+        settle.navigate(.failed, at: Self.now)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        lastActivity = Date()
+        settle.navigate(.failed, at: Self.now)
     }
 }

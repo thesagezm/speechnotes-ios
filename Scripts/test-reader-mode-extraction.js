@@ -27,17 +27,20 @@ const REPO = path.join(__dirname, '..');
 const SERVICE = path.join(REPO, 'App', 'Sources', 'Services', 'WebArticleService.swift');
 const WALKER = path.join(REPO, 'App', 'Resources', 'JS', 'html-to-markdown.js');
 
-// ---- the script, extracted from the Swift string literal ----------------
-function extractScript() {
+// ---- the scripts, extracted from their Swift string literals ------------
+// Swift multi-line literals drop the closing delimiter's indentation.
+function swiftLiteral(name) {
   const src = fs.readFileSync(SERVICE, 'utf8');
-  const match = src.match(/let js = """\n([\s\S]*?)\n\s*"""/);
-  if (!match) { console.error('could not find the extraction script in WebArticleService.swift'); process.exit(1); }
-  const body = match[1];
-  // Swift multi-line literals drop the closing delimiter's indentation.
-  const lines = body.split('\n');
+  const match = src.match(new RegExp('let ' + name + ' = """\\n([\\s\\S]*?)\\n\\s*"""'));
+  if (!match) { console.error(`could not find the ${name} script in WebArticleService.swift`); process.exit(1); }
+  const lines = match[1].split('\n');
   const indent = Math.min.apply(null, lines.filter(l => l.trim()).map(l => l.length - l.trimStart().length));
-  const js = lines.map(l => (l.trim() ? l.slice(indent) : l)).join('\n');
-  return js.replace('\\(planJSON)', JSON.stringify(PLAN));
+  return lines.map(l => (l.trim() ? l.slice(indent) : l)).join('\n');
+}
+
+function extractScript() {
+  // `js` is the first `let js` in the file: the extraction, not the batch conversion.
+  return swiftLiteral('js').replace('\\(planJSON)', JSON.stringify(PLAN));
 }
 
 // The plan SpeechLogic's ReaderModeExtraction produces (see
@@ -275,6 +278,114 @@ function longText(n) { return 'The story continues here. '.repeat(Math.ceil(n / 
   const out = runExtraction(doc);
   check('a class-named content root takes the fast path', out.textFromMarkdown, true);
   check('the nav never reaches it', out.markdown.includes('Menu'), false);
+}
+
+// 5. The READINESS PROBE reports what is in view, and nothing more. What
+//    the answers MEAN is ArticleSettle's and InterstitialPage's — in the
+//    package, with the logic tests — so this pins only the report: the
+//    document's marker, whether it is parsed, and a SHORT page's own text.
+{
+  const PROBE = swiftLiteral('readinessProbe');
+
+  // A tiny document for the probe: a body of [nodeName, text] pairs, and
+  // what the page says about itself.
+  function probeDocument(page) {
+    const body = { nodeName: 'BODY', childNodes: [], parentNode: null };
+    for (const [name, value] of page.body || []) {
+      const element = { nodeType: 1, nodeName: name, childNodes: [], parentNode: body };
+      if (value !== null) {
+        element.childNodes.push({ nodeType: 3, nodeValue: value, parentNode: element });
+      }
+      body.childNodes.push(element);
+    }
+    body.getElementsByTagName = () => new Array(page.elements || 10);
+    body.textContent = (page.body || []).map(([, value]) => value || '').join('');
+    const document = {
+      title: page.title || '',
+      readyState: page.state || 'interactive',
+      location: { href: page.href === undefined ? 'about:blank' : page.href },
+      body,
+      querySelector: (selector) => (page.root ? { nodeName: 'MAIN' } : null),
+      // Text nodes in document order.
+      createTreeWalker: (root, whatToShow) => {
+        if (whatToShow !== 4) throw new Error('the probe must ask for text nodes');
+        const nodes = [];
+        (function walk(node) {
+          for (const child of node.childNodes) {
+            if (child.nodeType === 3) nodes.push(child); else walk(child);
+          }
+        })(root);
+        let next = 0;
+        return { nextNode: () => (next < nodes.length ? nodes[next++] : null) };
+      }
+    };
+    const window = page.window || {};
+    const sandbox = { document, window, JSON, String, Date, Math, NodeFilter: { SHOW_TEXT: 4 } };
+    vm.createContext(sandbox);
+    const out = JSON.parse(vm.runInContext(PROBE, sandbox));
+    return { out, window };
+  }
+
+  const run = probeDocument({
+    title: 'A Story', state: 'loading', root: false,
+    body: [['H1', 'A Story'], ['P', 'The first paragraph.'], ['P', null]],
+    elements: 4
+  });
+  check('the probe marks its document', typeof run.out.id === 'string' && run.out.id.length > 0, true);
+  check('a document still loading is not parsed', run.out.ready, false);
+  check("the probe reports the page's title", run.out.title, 'A Story');
+  check("the probe reports whether there is an article root", run.out.root, false);
+  check('the marker is set on the document it names', typeof run.window.__snPassDoc, 'string');
+  check("the probe reports the document's URL", run.out.href, 'about:blank');
+
+  const onPage = probeDocument({
+    title: 'A Story', state: 'complete', href: 'https://example.com/story', elements: 4,
+    body: [['P', 'The first paragraph.']]
+  });
+  check("the probe reports the page's own URL", onPage.out.href, 'https://example.com/story');
+
+  const again = probeDocument({ title: 'A Story', state: 'interactive', window: run.window, elements: 4 });
+  check('a parsed document (interactive) is parsed', again.out.ready, true);
+  check('the same document keeps the same marker', again.out.id, run.out.id);
+  const complete = probeDocument({ state: 'complete', window: run.window, elements: 4 });
+  check('a complete document is parsed', complete.out.ready, true);
+
+  const fresh = probeDocument({ state: 'complete', window: {}, elements: 4 });
+  check('a new document gets a new marker', fresh.out.id !== run.window.__snPassDoc, true);
+
+  const cloudflare = probeDocument({
+    // What stackoverflow.com served: the title and the noscript copy.
+    title: 'Just a moment...', state: 'interactive', elements: 6,
+    body: [['DIV', 'Enable JavaScript and cookies to continue'], ['NOSCRIPT', null], ['SCRIPT', 'window._cf_chl_opt = {};'], ['STYLE', '.margin { color: red; }']]
+  });
+  check('a bot-check page is reported by its title', cloudflare.out.title, 'Just a moment...');
+  check("a short page's own text is reported", cloudflare.out.text, 'Enable JavaScript and cookies to continue');
+  check('script and style text never counts as the page text', cloudflare.out.text.includes('_cf_chl_opt'), false);
+
+  const indented = probeDocument({
+    title: '', elements: 3,
+    body: [['P', '\n   Checking\n\t your browser   before\naccessing. '], ['DIV', '   \n ']]
+  });
+  check('text nodes are joined with one space', indented.out.text, '\n   Checking\n\t your browser   before\naccessing. ');
+
+  const story = longText(1600);
+  const article = probeDocument({
+    title: 'Attention required', state: 'interactive', root: true, elements: 900,
+    body: [['ARTICLE', story], ['SCRIPT', 'track("view");']]
+  });
+  check("a long page's text is never read", article.out.text, '');
+  check('a long page reports its article root', article.out.root, true);
+
+  const capped = probeDocument({ title: '', elements: 2, body: [['P', 'x'.repeat(4000)]] });
+  check('a long text is cut just past the limit', capped.out.text.length, 1501);
+
+  const broken = (() => {
+    const sandbox = { document: null, window: {}, JSON, String, Date, Math, NodeFilter: { SHOW_TEXT: 4 } };
+    vm.createContext(sandbox);
+    return JSON.parse(vm.runInContext(PROBE, sandbox));
+  })();
+  check('a page that cannot be read reports no document', broken.id, '');
+  check('a page that cannot be read is not parsed', broken.ready, false);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

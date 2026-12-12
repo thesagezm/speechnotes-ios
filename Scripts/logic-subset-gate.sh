@@ -46,6 +46,7 @@ KEEP_SOURCES=(
   PdfPageOffset
   SpeechSanitizer
   PaywallHeuristics
+  ArticleSettle
   TextHash
   EpubTocParser
   FeedParser
@@ -55,6 +56,8 @@ KEEP_TESTS=(
   SelectionOffsetMapper
   MarkdownSlashMenu
   PaywallHeuristics
+  ArticleSettle
+  InterstitialPage
   EpubTocParser
   FeedParser
 )
