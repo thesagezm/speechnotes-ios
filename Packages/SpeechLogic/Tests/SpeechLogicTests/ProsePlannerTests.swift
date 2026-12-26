@@ -459,8 +459,13 @@ final class ProsePlannerTests: XCTestCase {
     /// Text with its style marked per span, so a bold run that came back
     /// plain (or vice versa) after a cut shows up as a different string.
     private func styledText(of blocks: [Block]) -> String {
-        blocks.flatMap(styledSpans).map { span in
-            (span.bold ? "B" : "") + (span.italic ? "I" : "") + (span.code ? "C" : "") + "{" + span.text.filter { !$0.isWhitespace } + "}"
+        blocks.flatMap(styledSpans).map { span -> String in
+            var marks = ""
+            if span.bold { marks += "B" }
+            if span.italic { marks += "I" }
+            if span.code { marks += "C" }
+            let body = span.text.filter { !$0.isWhitespace }
+            return marks + "{" + body + "}"
         }.joined()
     }
 
