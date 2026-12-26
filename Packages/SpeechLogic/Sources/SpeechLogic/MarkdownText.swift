@@ -30,7 +30,10 @@ public enum MarkdownText {
         /// a space).
         case paragraph(text: String, spans: [StyledSpan])
         case bulletList(items: [ListItem])
-        case orderedList(items: [ListItem])
+        /// `start` is the number the first top-level item wears — the
+        /// source's own (`3. foo` starts at 3), and the continuation number
+        /// when the reading view cuts a very long list into pieces.
+        case orderedList(items: [ListItem], start: Int)
         case quote(String, spans: [StyledSpan])
         case code(language: String?, text: String)
         case divider
@@ -78,6 +81,11 @@ public enum MarkdownText {
         public var imageURL: String?
         /// The maths region this span came from. nil for everything else.
         public var math: MathNotation.Segment?
+        /// What the engine says in place of `text`. nil for prose, which is
+        /// spoken as written. A list marker or a rule folded into a quote or
+        /// a list item sets it empty: the eye needs the bullet, the engine
+        /// does not.
+        public var spokenOverride: String?
 
         public init(
             text: String,
@@ -88,7 +96,8 @@ public enum MarkdownText {
             linkURL: String? = nil,
             imageAlt: String? = nil,
             imageURL: String? = nil,
-            math: MathNotation.Segment? = nil
+            math: MathNotation.Segment? = nil,
+            spokenOverride: String? = nil
         ) {
             self.text = text
             self.bold = bold
@@ -99,6 +108,7 @@ public enum MarkdownText {
             self.imageAlt = imageAlt
             self.imageURL = imageURL
             self.math = math
+            self.spokenOverride = spokenOverride
         }
 
         /// A plain, unstyled span — the fallback every consumer uses when a
@@ -112,7 +122,7 @@ public enum MarkdownText {
         public var isMath: Bool { math != nil }
         /// The spoken form of this span — the maths words for a formula, its
         /// own text for everything else.
-        public var spoken: String { math?.spoken ?? text }
+        public var spoken: String { spokenOverride ?? math?.spoken ?? text }
     }
 
     // MARK: - List markers
@@ -132,9 +142,15 @@ public enum MarkdownText {
     /// PURE: the marker is the same string for the SwiftUI renderer and
     /// for the native text view, so the two can never disagree about what
     /// a list looks like.
-    public static func orderedListMarkers(for items: [ListItem]) -> [String] {
-        // One counter per nesting level. `counters[0]` is the top level's.
-        var counters: [Int: Int] = [:]
+    public static func orderedListMarkers(
+        for items: [ListItem],
+        start: Int = 1
+    ) -> [String] {
+        // One counter per nesting level. `counters[0]` is the top level's,
+        // and it opens one BELOW the list's start so the first item lands
+        // on it (a list that starts at 3 numbers 3, 4, 5…). Deeper levels
+        // always open at 1.
+        var counters: [Int: Int] = [0: max(0, start - 1)]
         var markers: [String] = []
         markers.reserveCapacity(items.count)
         var previousLevel = 0
@@ -233,7 +249,7 @@ public enum MarkdownText {
         return out
     }
 
-    private static func normalize(_ markdown: String) -> String {
+    static func normalize(_ markdown: String) -> String {
         markdown.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
     }
@@ -314,7 +330,7 @@ public enum MarkdownText {
     }
 
     /// Which form of the maths a consumer gets.
-    private enum MathForm: Equatable {
+    enum MathForm: Equatable {
         /// The engine's form: words ("beta", "sum from i equals 1").
         case spoken
         /// The reader's form: glyphs ("β", "∑_i=1^n").
@@ -333,7 +349,7 @@ public enum MarkdownText {
     /// pronounce a name nobody asked for. A maths span therefore speaks
     /// its WORD form ("beta", "sum"), while everything else speaks its
     /// text. This is the whole reason `StyledSpan` carries two strings.
-    private static func blockText(for block: MarkdownBlock, math: MathForm) -> String {
+    static func blockText(for block: MarkdownBlock, math: MathForm) -> String {
         func plain(_ spans: [StyledSpan]) -> String {
             switch math {
             case .spoken: return spans.map(\.spoken).joined()
@@ -346,7 +362,7 @@ public enum MarkdownText {
             // `text` and the words in `math.spoken`), so the block's own
             // `text` field is not used here.
             return plain(blockSpans(block))
-        case .bulletList(let items), .orderedList(let items):
+        case .bulletList(let items), .orderedList(let items, _):
             return items.map { item -> String in
                 let body = item.spans.isEmpty ? item.text : plain(item.spans)
                 if item.isTask { return (item.isDone ? "Done: " : "To do: ") + body }
@@ -373,13 +389,90 @@ public enum MarkdownText {
     }
 
     /// The spans of a block, for the speech path.
-    private static func blockSpans(_ block: MarkdownBlock) -> [StyledSpan] {
+    static func blockSpans(_ block: MarkdownBlock) -> [StyledSpan] {
         switch block {
         case .heading(_, _, let spans): return spans
         case .paragraph(_, let spans): return spans
         case .quote(_, let spans): return spans
         default: return []
         }
+    }
+
+    /// A block as the LINES a quote or a list item folds it into — text and
+    /// spans together, so a list, a table or a formula nested in either
+    /// loses nothing on its way into the parent's one span list. Lists keep
+    /// their markers (for the eye only), code its style, an image its run.
+    static func displayLines(of block: MarkdownBlock) -> [(text: String, spans: [StyledSpan])] {
+        switch block {
+        case .heading(_, let text, let spans), .paragraph(let text, let spans), .quote(let text, let spans):
+            return [(text, spans)]
+        case .bulletList(let items):
+            return listLines(items, markers: bulletListMarkers(for: items))
+        case .orderedList(let items, let start):
+            return listLines(items, markers: orderedListMarkers(for: items, start: start))
+        case .code(_, let text):
+            return [(text, [StyledSpan(text: text, code: true)])]
+        case .divider:
+            return [("———", [StyledSpan(text: "———", spokenOverride: "")])]
+        case .image(let alt, let url):
+            return [(alt, [StyledSpan(text: alt, imageAlt: alt, imageURL: url)])]
+        case .math(let display, let spoken):
+            let formula = MathNotation.Segment(source: display, display: display, spoken: spoken, isBare: false, isDisplay: true)
+            return [(display, [StyledSpan(text: display, math: formula)])]
+        case .table(let headers, let rows):
+            // A header line, then one line per row, cells joined by commas.
+            return tableLines([headers] + rows)
+        }
+    }
+
+    /// A table's rows, each as one line of comma-separated cells (the
+    /// header row first) — the form a table takes inside a quote.
+    private static func tableLines(_ rows: [[[StyledSpan]]]) -> [(text: String, spans: [StyledSpan])] {
+        rows.map { cells in
+            var spans: [StyledSpan] = []
+            for (index, cell) in cells.enumerated() {
+                if index > 0 { spans.append(.plain(", ")) }
+                spans.append(contentsOf: cell)
+            }
+            return (spans.map(\.text).joined(), spans)
+        }
+    }
+
+    /// One line per item, each opening with its marker — or its checkbox,
+    /// for a task — at its nesting indent.
+    static func listLines(_ items: [ListItem], markers: [String]) -> [(text: String, spans: [StyledSpan])] {
+        items.enumerated().map { index, item in
+            let lead: StyledSpan
+            if item.isTask {
+                lead = StyledSpan(text: item.isDone ? "☑ " : "☐ ",
+                                  spokenOverride: item.isDone ? "Done: " : "To do: ")
+            } else {
+                lead = StyledSpan(
+                    text: String(repeating: "  ", count: max(0, item.level)) + (index < markers.count ? markers[index] : "•") + " ",
+                    spokenOverride: ""
+                )
+            }
+            let spans = [lead] + (item.spans.isEmpty ? [.plain(item.text)] : item.spans)
+            return (spans.map(\.text).joined(), spans)
+        }
+    }
+
+    /// Lines joined into one span list with a break between them.
+    static func joinedLines(_ lines: [[StyledSpan]]) -> [StyledSpan] {
+        var out: [StyledSpan] = []
+        for line in lines {
+            if !out.isEmpty { out.append(StyledSpan(text: "\n")) }
+            out.append(contentsOf: line)
+        }
+        return out
+    }
+
+    /// A code block's body: maths tokens restored, the fence's own trailing
+    /// newline dropped — it is structure, not content.
+    static func codeText(_ raw: String) -> String {
+        var body = restoreMath(raw)
+        if body.hasSuffix("\n") { body.removeLast() }
+        return body
     }
 
     /// Strips inline syntax from one chunk of RAW text (the editing path —
@@ -527,7 +620,7 @@ public enum MarkdownText {
     /// `\$` never opens or closes), and regions whose shape the gate would
     /// refuse anyway (edge whitespace, digits-only bodies) are left alone so
     /// a note about prices reaches the parser byte-for-byte unchanged.
-    private static func protectMath(_ markdown: String) -> String {
+    static func protectMath(_ markdown: String) -> String {
         guard markdown.contains("$") else { return markdown }
         var fenceChar: Character? = nil
         var protectedLines: [String] = []
@@ -605,7 +698,7 @@ public enum MarkdownText {
     /// and blocks, link/image targets — including the paths that should
     /// never contain a token, so a token that leaked somewhere unexpected
     /// can only ever restore to exactly what the author typed.
-    private static func restoreMath(_ text: String) -> String {
+    static func restoreMath(_ text: String) -> String {
         guard text.contains(mathGuardOpen) else { return text }
         var out = ""
         out.reserveCapacity(text.count)
@@ -666,24 +759,13 @@ public enum MarkdownText {
             ))
 
         case let paragraph as Paragraph:
-            let spans = spans(of: paragraph.children)
-            // A paragraph that is exactly one image renders as an image
-            // block — the alt text is not body copy.
-            let images = spans.filter(\.isImage)
-            if images.count == 1, spans.count == 1,
-               let alt = images[0].imageAlt, let url = images[0].imageURL {
-                result.append(.image(alt: alt, url: url))
-            } else if let formula = standaloneMath(spans) {
-                // A paragraph holding ONE `$$…$$` formula and nothing else
-                // is a display formula — its own centred line, not prose
-                // with a formula in it.
-                result.append(.math(display: formula.display, spoken: formula.spoken))
-            } else if !spans.isEmpty {
-                result.append(.paragraph(text: spans.map(\.text).joined(), spans: spans))
-            }
+            appendParagraph(spans(of: paragraph.children), to: &result)
 
         case let list as OrderedList:
-            result.append(.orderedList(items: listItems(of: list)))
+            result.append(.orderedList(
+                items: listItems(of: list),
+                start: max(1, Int(list.startIndex))
+            ))
 
         case let list as UnorderedList:
             result.append(.bulletList(items: listItems(of: list)))
@@ -703,9 +785,7 @@ public enum MarkdownText {
             // The fence's own trailing newline is structure, not content.
             // Restored like every other raw read: a token that slipped past
             // the fence tracker must come back as the author's bytes.
-            var body = restoreMath(code.code)
-            if body.hasSuffix("\n") { body.removeLast() }
-            result.append(.code(language: code.language, text: body))
+            result.append(.code(language: code.language, text: codeText(code.code)))
 
         case is ThematicBreak:
             result.append(.divider)
@@ -716,9 +796,13 @@ public enum MarkdownText {
             }
 
         case is HTMLBlock:
-            // Raw HTML has no reading in a notes app — skipped, the same
-            // call the old scanner made for comments.
-            break
+            // Raw HTML is READ, not skipped. cmark hands a pasted `<div>`,
+            // `<table>` or `<p>…</p>` over as one opaque string, and
+            // dropping it is how a "highly formatted" note lost whole
+            // passages. The fragment walker turns it back into blocks.
+            if let html = node as? HTMLBlock {
+                result.append(contentsOf: htmlFragmentBlocks(restoreMath(html.rawHTML)))
+            }
 
         default:
             // Anything unmodelled (definitions, directives) contributes its
@@ -727,6 +811,25 @@ public enum MarkdownText {
             if !text.isEmpty {
                 result.append(.paragraph(text: text, spans: [.plain(text)]))
             }
+        }
+    }
+
+    /// A paragraph's spans as a block: a paragraph that is exactly one image
+    /// renders as an image block (the alt text is not body copy), a paragraph
+    /// holding one display formula and nothing else is a formula block, and
+    /// everything else is prose.
+    static func appendParagraph(_ spans: [StyledSpan], to result: inout [MarkdownBlock]) {
+        let images = spans.filter(\.isImage)
+        if images.count == 1, spans.count == 1,
+           let alt = images[0].imageAlt, let url = images[0].imageURL {
+            result.append(.image(alt: alt, url: url))
+        } else if let formula = standaloneMath(spans) {
+            // A paragraph holding ONE `$$…$$` formula and nothing else
+            // is a display formula — its own centred line, not prose
+            // with a formula in it.
+            result.append(.math(display: formula.display, spoken: formula.spoken))
+        } else if !spans.isEmpty {
+            result.append(.paragraph(text: spans.map(\.text).joined(), spans: spans))
         }
     }
 
@@ -785,13 +888,24 @@ public enum MarkdownText {
             itemSpans = []
         }
 
+        /// One more line on the item. The preview draws `lineSpans`, never
+        /// `textParts` — a line appended to the text alone is a line the
+        /// reader never sees.
+        func appendLine(_ text: String, _ lineSpans: [StyledSpan]) {
+            guard !text.isEmpty else { return }
+            if !textParts.isEmpty {
+                textParts.append("\n")
+                itemSpans.append(StyledSpan(text: "\n"))
+            }
+            textParts.append(text)
+            itemSpans.append(contentsOf: lineSpans)
+        }
+
         for child in item.children {
             switch child {
             case let paragraph as Paragraph:
                 let childSpans = spans(of: paragraph.children)
-                if !textParts.isEmpty { textParts.append("\n") }
-                textParts.append(childSpans.map(\.text).joined())
-                itemSpans.append(contentsOf: childSpans)
+                appendLine(childSpans.map(\.text).joined(), childSpans)
             case let subList as UnorderedList:
                 flush()
                 flattenSubList(subList, level: level + 1, into: &items)
@@ -799,13 +913,18 @@ public enum MarkdownText {
                 flush()
                 flattenSubList(subList, level: level + 1, into: &items)
             case let code as CodeBlock:
-                if !textParts.isEmpty { textParts.append("\n") }
-                textParts.append(restoreMath(code.code))
+                let body = codeText(code.code)
+                appendLine(body, [StyledSpan(text: body, code: true)])
             default:
-                let text = plainInlineText(of: child.children)
-                if !text.isEmpty {
-                    if !textParts.isEmpty { textParts.append("\n") }
-                    textParts.append(text)
+                // Any other block child — a quote, a heading, a table, raw
+                // HTML — is folded line by line, text AND spans. It used to
+                // contribute its flattened words to the text and nothing to
+                // the spans, and the paragraphs inside ran together without
+                // so much as a space.
+                var inner: [MarkdownBlock] = []
+                appendBlock(child, to: &inner)
+                for line in inner.flatMap(displayLines(of:)) {
+                    appendLine(line.text, line.spans)
                 }
             }
         }
@@ -820,28 +939,71 @@ public enum MarkdownText {
     }
 
     private static func flattenQuote(_ quote: BlockQuote, into lines: inout [String], spans out: inout [StyledSpan]) {
+        func appendLine(_ text: String, _ lineSpans: [StyledSpan]) {
+            guard !text.isEmpty else { return }
+            if !lines.isEmpty { out.append(StyledSpan(text: "\n")) }
+            lines.append(text)
+            out.append(contentsOf: lineSpans)
+        }
         for child in quote.children {
             switch child {
             case let paragraph as Paragraph:
                 let paragraphSpans = spans(of: paragraph.children)
-                let text = paragraphSpans.map(\.text).joined()
-                if !text.isEmpty {
-                    if !lines.isEmpty { out.append(StyledSpan(text: "\n")) }
-                    lines.append(text)
-                    out.append(contentsOf: paragraphSpans)
-                }
+                appendLine(paragraphSpans.map(\.text).joined(), paragraphSpans)
             case let nested as BlockQuote:
                 flattenQuote(nested, into: &lines, spans: &out)
             case let code as CodeBlock:
-                lines.append(restoreMath(code.code))
+                let body = codeText(code.code)
+                appendLine(body, [StyledSpan(text: body, code: true)])
             default:
-                let text = plainInlineText(of: child.children)
-                if !text.isEmpty { lines.append(text) }
+                // A list, a table, raw HTML inside the quote: folded in line
+                // by line, text AND spans. The words used to land in `lines`
+                // with nothing in `spans` — the only thing the preview
+                // draws — and nested items were glued into one run
+                // ("first pointsecond point").
+                var inner: [MarkdownBlock] = []
+                appendBlock(child, to: &inner)
+                for line in inner.flatMap(displayLines(of:)) {
+                    appendLine(line.text, line.spans)
+                }
             }
         }
     }
 
     // MARK: - Inline spans (the AST walk)
+
+    /// The inline style in force at one point of the walk.
+    ///
+    /// Two sources. The AST's own containers carry theirs (`**bold**` is a
+    /// `Strong` node the walk descends into), but a raw HTML style tag does
+    /// not: `<b>` is an `InlineHTML` leaf with no container around what it
+    /// styles, so the style it opens has to be REMEMBERED until its closing
+    /// tag turns up further along the same block.
+    struct InlineStyle: Equatable {
+        var bold = false
+        var italic = false
+        var strike = false
+        var code = false
+        var link: String? = nil
+
+        /// A fresh span wearing exactly this style.
+        func span(_ text: String) -> StyledSpan {
+            StyledSpan(text: text, bold: bold, italic: italic, code: code, strike: strike, linkURL: link)
+        }
+
+        /// This style laid over a span that came from an AST container: the
+        /// container's own flags stay set, and the link applies where the
+        /// span has none of its own.
+        func applied(to span: StyledSpan) -> StyledSpan {
+            var out = span
+            out.bold = out.bold || bold
+            out.italic = out.italic || italic
+            out.strike = out.strike || strike
+            out.code = out.code || code
+            if out.linkURL == nil { out.linkURL = link }
+            return out
+        }
+    }
 
     /// The inline children of one block, as styled spans. Containers recurse
     /// with their flags set; breaks become newlines; an image becomes an
@@ -852,14 +1014,14 @@ public enum MarkdownText {
     /// display layer can typeset the formula differently from the prose
     /// around it, and the speech layer can say "the rate is r" instead of
     /// "the rate is dollar r dollar".
-    private static func spans<S: Sequence>(of children: S) -> [StyledSpan] where S.Element == any Markup {
+    static func spans<S: Sequence>(
+        of children: S,
+        style: InlineStyle = InlineStyle()
+    ) -> [StyledSpan] where S.Element == any Markup {
         var out: [StyledSpan] = []
-        collectSpans(children, bold: false, italic: false, strike: false, into: &out)
-        let kept = out.compactMap { span in
-            // Drop empty text spans except images (an empty alt is legal).
-            span.isImage || !span.text.isEmpty ? span : nil
-        }
-        return mergeAdjacent(kept)
+        collectSpans(children, style: style, into: &out)
+        // Drop empty text spans except images (an empty alt is legal).
+        return cleaned(out.filter { $0.isImage || !$0.text.isEmpty })
     }
 
     /// Merge neighbouring text spans that carry the same styling.
@@ -872,7 +1034,7 @@ public enum MarkdownText {
     ///
     /// Maths and image spans are never merged: a formula is its own unit,
     /// and an image is its own block.
-    private static func mergeAdjacent(_ spans: [StyledSpan]) -> [StyledSpan] {
+    static func mergeAdjacent(_ spans: [StyledSpan]) -> [StyledSpan] {
         var out: [StyledSpan] = []
         for span in spans {
             if var last = out.last,
@@ -880,7 +1042,7 @@ public enum MarkdownText {
                span.imageAlt == nil, span.imageURL == nil, span.math == nil,
                last.bold == span.bold, last.italic == span.italic,
                last.code == span.code, last.strike == span.strike,
-               last.linkURL == span.linkURL {
+               last.linkURL == span.linkURL, last.spokenOverride == span.spokenOverride {
                 last.text += span.text
                 out[out.count - 1] = last
                 continue
@@ -888,6 +1050,12 @@ public enum MarkdownText {
             out.append(span)
         }
         return out
+    }
+
+    /// A span list with its empty text spans dropped and its neighbours
+    /// merged — the form every consumer wants.
+    static func cleaned(_ spans: [StyledSpan]) -> [StyledSpan] {
+        mergeAdjacent(spans.filter { $0.isImage || !$0.text.isEmpty })
     }
 
     /// A text run split into prose and maths spans.
@@ -900,7 +1068,7 @@ public enum MarkdownText {
     /// A run inside inline code or a link keeps its literal text — code
     /// spans are verbatim by definition, and a formula inside a link label
     /// is a link label.
-    private static func splitMath(
+    static func splitMath(
         _ text: String,
         bold: Bool,
         italic: Bool,
@@ -935,98 +1103,153 @@ public enum MarkdownText {
         return out
     }
 
-    private static func collectSpans<S: Sequence>(
+    static func collectSpans<S: Sequence>(
         _ children: S,
-        bold: Bool,
-        italic: Bool,
-        strike: Bool,
+        style base: InlineStyle,
         into out: inout [StyledSpan]
     ) where S.Element == any Markup {
+        // A style tag changes the style for everything that follows it in
+        // THIS sequence, so the walk carries it along.
+        var style = base
         for child in children {
             switch child {
             case let text as Text:
                 // A maths token restores BEFORE the maths gate runs: the
                 // gate must see the source the author typed, not cmark's
                 // de-escaped rewrite of it.
-                out.append(contentsOf: splitMath(
-                    restoreMath(text.string), bold: bold, italic: italic, strike: strike
-                ))
+                let pieces = splitMath(restoreMath(text.string), bold: false, italic: false, strike: false)
+                out.append(contentsOf: pieces.map(style.applied))
 
             case let strong as Strong:
-                collectSpans(strong.children, bold: true, italic: italic, strike: strike, into: &out)
+                var inner = style
+                inner.bold = true
+                collectSpans(strong.children, style: inner, into: &out)
 
             case let emphasis as Emphasis:
-                collectSpans(emphasis.children, bold: bold, italic: true, strike: strike, into: &out)
+                var inner = style
+                inner.italic = true
+                collectSpans(emphasis.children, style: inner, into: &out)
 
             case let code as InlineCode:
                 // Code is verbatim by definition — the restore gives back
                 // exactly what was between the backticks.
-                out.append(StyledSpan(
-                    text: restoreMath(code.code), bold: bold, italic: italic,
-                    code: true, strike: strike
-                ))
+                var span = style.span(restoreMath(code.code))
+                span.code = true
+                out.append(span)
 
             case let strikeNode as Strikethrough:
-                collectSpans(strikeNode.children, bold: bold, italic: italic, strike: true, into: &out)
+                var inner = style
+                inner.strike = true
+                collectSpans(strikeNode.children, style: inner, into: &out)
 
             case let link as Markdown.Link:
                 // The destination restored like any other raw AST text: a
                 // maths token that ended up inside a URL (rare, but a
                 // `$…$`-shaped path would do it) must become that URL back.
                 let destination = restoreMath(link.destination ?? "")
-                let inner = spans(of: link.children)
-                if inner.count == 1, !inner[0].isImage {
-                    var span = inner[0]
-                    span.linkURL = destination
-                    out.append(span)
-                } else if inner.contains(where: \.isMath) {
-                    // A link whose label holds a formula: each span keeps the
-                    // link, so the formula still renders (and still speaks)
-                    // instead of being flattened into one plain string.
-                    for span in inner {
-                        var linked = span
-                        linked.linkURL = destination
-                        out.append(linked)
-                    }
-                } else {
-                    out.append(StyledSpan(
-                        text: inner.map(\.text).joined(),
-                        bold: bold, italic: italic, code: false,
-                        strike: strike, linkURL: destination
-                    ))
+                // EVERY span of the label keeps its own shape and gains the
+                // link. A label with more than one span used to be flattened
+                // into one plain string — a `[![alt](pic.png)](url)` lost
+                // its picture, `**[bold and plain](url)**` lost its emphasis
+                // and its bold.
+                for span in spans(of: link.children) {
+                    var linked = style.applied(to: span)
+                    linked.linkURL = destination
+                    out.append(linked)
                 }
 
             case let image as Markdown.Image:
                 let alt = plainInlineText(of: image.children)
                 out.append(StyledSpan(
                     text: alt,
-                    bold: bold, italic: italic, code: false, strike: strike,
-                    imageAlt: alt, imageURL: restoreMath(image.source ?? "")
+                    bold: style.bold, italic: style.italic, code: false, strike: style.strike,
+                    linkURL: style.link, imageAlt: alt,
+                    imageURL: restoreMath(image.source ?? "")
                 ))
 
-            case let soft as SoftBreak:
+            case is SoftBreak, is LineBreak:
                 // Notes semantics: the author pressed return, so a line
-                // break it is (GFM would render a space).
-                out.append(StyledSpan(text: "\n"))
+                // break it is (GFM would render a space). One is enough:
+                // `line<br>` followed by the source's own newline is ONE
+                // break in a browser, and two of them here opened a blank
+                // line between every line of a `<br>`-separated note.
+                if out.last?.text.hasSuffix("\n") != true {
+                    out.append(StyledSpan(text: "\n"))
+                }
 
-            case let hard as LineBreak:
-                out.append(StyledSpan(text: "\n"))
-
-            case is InlineHTML:
-                // Raw inline tags have no display — skipped, as before.
-                break
+            case let html as InlineHTML:
+                // Raw inline tags are READ, not skipped — see
+                // `inlineHTMLAction`.
+                switch inlineHTMLAction(html.rawHTML, style: &style) {
+                case .newline:
+                    if out.last?.text.hasSuffix("\n") != true {
+                        out.append(StyledSpan(text: "\n"))
+                    }
+                case .image(let alt, let url):
+                    out.append(StyledSpan(
+                        text: alt,
+                        bold: style.bold, italic: style.italic, code: false, strike: style.strike,
+                        linkURL: style.link, imageAlt: alt, imageURL: url
+                    ))
+                case .none:
+                    break
+                }
 
             default:
-                // Unknown inline container: descend with current flags so
-                // nothing inside is lost.
-                collectSpans(child.children, bold: bold, italic: italic, strike: strike, into: &out)
+                // Unknown inline container: descend with the current style
+                // so nothing inside is lost.
+                collectSpans(child.children, style: style, into: &out)
             }
         }
     }
 
+    /// What one raw inline tag does to the walk.
+    private enum InlineHTMLAction {
+        case newline
+        case image(alt: String, url: String)
+        case none
+    }
+
+    /// A raw inline tag, read instead of skipped.
+    ///
+    /// `<br>` is a line break the author typed — dropped, the words either
+    /// side of it ran together ("first pointsecond point"). `<img>` is a
+    /// picture with alt text — dropped, the alt text went with it. And the
+    /// style tags open and close the style for the rest of the block, so
+    /// `<b>lead</b> body` shows a bold lead. Anything else (`<span>`,
+    /// `<sup>`, an anchor, a comment) is transparent: its tag is not
+    /// content, its text is.
+    private static func inlineHTMLAction(_ raw: String, style: inout InlineStyle) -> InlineHTMLAction {
+        guard let tag = parseHTMLTag(raw) else { return .none }
+        switch tag.name {
+        case "br":
+            return .newline
+        case "img":
+            guard let source = tag.attributes["src"], !source.isEmpty else { return .none }
+            return .image(alt: tag.attributes["alt"] ?? "", url: restoreMath(source))
+        case "b", "strong":
+            style.bold = !tag.isClosing
+        case "i", "em":
+            style.italic = !tag.isClosing
+        case "s", "strike", "del":
+            style.strike = !tag.isClosing
+        case "code", "tt", "kbd", "samp":
+            style.code = !tag.isClosing
+        case "a":
+            if tag.isClosing {
+                style.link = nil
+            } else {
+                style.link = tag.attributes["href"].flatMap { $0.isEmpty ? nil : restoreMath($0) }
+            }
+        default:
+            break
+        }
+        return .none
+    }
+
     /// The plain text of inline children — for contexts that want one string
     /// (table cells, image alt, fallbacks).
-    private static func plainInlineText<S: Sequence>(of children: S) -> String where S.Element == any Markup {
+    static func plainInlineText<S: Sequence>(of children: S) -> String where S.Element == any Markup {
         spans(of: children).map(\.text).joined()
     }
 
@@ -1068,6 +1291,60 @@ public enum MarkdownText {
             }
         }
         return runs
+    }
+
+    // MARK: - Cutting spans
+
+    /// The part of `spans` that covers the UTF-16 `range`, every kept span
+    /// still wearing its style.
+    ///
+    /// The reading view cuts a paragraph too tall for one text view at
+    /// sentence boundaries — offsets into the paragraph's text — and this is
+    /// how a cut lands on the SPANS: the spans a piece straddles are sliced
+    /// (on scalar boundaries, so an emoji or a combining mark is never cut
+    /// in half), and a maths span or an image is kept whole in the piece it
+    /// STARTS in — never duplicated, never halved, because half a formula is
+    /// not a formula.
+    public static func subspans(_ spans: [StyledSpan], range: NSRange) -> [StyledSpan] {
+        guard range.location != NSNotFound, range.length > 0, range.location >= 0 else { return [] }
+        let rangeEnd = NSMaxRange(range)
+        var out: [StyledSpan] = []
+        var cursor = 0
+        for span in spans {
+            let start = cursor
+            let units = Array(span.text.utf16)
+            let end = start + units.count
+            cursor = end
+            // Overlap test: `range.location..<rangeEnd` against this span.
+            guard end > range.location, start < rangeEnd else { continue }
+            if span.isImage || span.isMath {
+                // It belongs to the piece it STARTS in. A range that opens
+                // inside one is a cut the sentence walk made through a
+                // formula: the whole formula stays with the text before it.
+                if start >= range.location { out.append(span) }
+                continue
+            }
+            let from = Self.scalarBoundary(max(range.location, start) - start, in: units, atStart: true)
+            let to = Self.scalarBoundary(min(rangeEnd, end) - start, in: units, atStart: false)
+            guard to > from else { continue }
+            var piece = span
+            piece.text = String(decoding: units[from..<to], as: UTF16.self)
+            out.append(piece)
+        }
+        return cleaned(out)
+    }
+
+    /// `index` moved off the middle of a surrogate pair, if it sat on one.
+    /// An offset that opens a slice steps back to the pair's high surrogate;
+    /// one that closes a slice steps back off a dangling high surrogate.
+    private static func scalarBoundary(_ index: Int, in units: [UInt16], atStart: Bool) -> Int {
+        guard index > 0, index < units.count else { return index }
+        let isLead = { (unit: UInt16) in unit >= 0xD800 && unit <= 0xDBFF }
+        let isTrail = { (unit: UInt16) in unit >= 0xDC00 && unit <= 0xDFFF }
+        if atStart {
+            return isTrail(units[index]) ? index - 1 : index
+        }
+        return isLead(units[index - 1]) ? index - 1 : index
     }
 
     // MARK: - Reference definitions

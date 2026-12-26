@@ -208,8 +208,19 @@ final class MarkdownTextTests: XCTestCase {
         let blocks = MarkdownText.blocks("- a\n- b\n\n1. one\n2. two")
         XCTAssertEqual(blocks, [
             .bulletList(items: [MarkdownText.ListItem(text: "a", spans: [.plain("a")]), MarkdownText.ListItem(text: "b", spans: [.plain("b")])]),
-            .orderedList(items: [MarkdownText.ListItem(text: "one", spans: [.plain("one")]), MarkdownText.ListItem(text: "two", spans: [.plain("two")])]),
+            .orderedList(items: [MarkdownText.ListItem(text: "one", spans: [.plain("one")]), MarkdownText.ListItem(text: "two", spans: [.plain("two")])], start: 1),
         ])
+    }
+
+    func testOrderedListKeepsTheNumberItStartsOn() {
+        // `3. third` is a list that starts at 3 — and the same field is the
+        // continuation number when the reading view cuts a long list.
+        let blocks = MarkdownText.blocks("3. third\n4. fourth\n5. fifth")
+        guard case .orderedList(let items, let start)? = blocks.first else {
+            XCTFail("expected an ordered list"); return
+        }
+        XCTAssertEqual(start, 3)
+        XCTAssertEqual(MarkdownText.orderedListMarkers(for: items, start: start), ["3.", "4.", "5."])
     }
 
     func testBlocksCodeKeptVerbatim() {
@@ -290,6 +301,181 @@ final class MarkdownTextTests: XCTestCase {
         XCTAssertEqual(imgs.count, 2)
         XCTAssertEqual(imgs.map(\.alt), ["a", "b"])
         XCTAssertEqual(imgs.map(\.url), ["x.png", "y.jpg"])
+    }
+
+    // MARK: - Raw HTML is read, never dropped
+    //
+    // cmark hands a pasted <div>, <p> or <table> over as one opaque string.
+    // Dropping it is how a "highly formatted" note lost whole passages —
+    // the "bottom half did not render" report. Each of these is a path
+    // that used to drop text.
+
+    func testHTMLBlockIsReadAsItsText() {
+        let blocks = MarkdownText.blocks("<div>\n<p>Hello <b>world</b>, this is the first paragraph.</p>\n<p>And the second paragraph survives too.</p>\n</div>")
+        XCTAssertEqual(blocks.count, 2, "\(blocks)")
+        guard case .paragraph(let text, let spans)? = blocks.first else {
+            XCTFail("expected a paragraph"); return
+        }
+        XCTAssertEqual(text, "Hello world, this is the first paragraph.")
+        XCTAssertTrue(spans.contains { $0.bold && $0.text == "world" }, "bold lost: \(spans)")
+    }
+
+    func testHTMLHeadingAndListLinesAreKept() {
+        let blocks = MarkdownText.blocks("<h2>Heading in HTML</h2>\n<ul>\n<li>first point</li>\n<li>second point</li>\n</ul>")
+        XCTAssertEqual(blocks.count, 2, "\(blocks)")
+        guard case .heading(let level, let text, _)? = blocks.first,
+              case .bulletList(let items)? = blocks.last else {
+            XCTFail("expected a heading and a list: \(blocks)"); return
+        }
+        XCTAssertEqual(level, 2)
+        XCTAssertEqual(text, "Heading in HTML")
+        XCTAssertEqual(items.map(\.text), ["first point", "second point"])
+    }
+
+    func testHTMLTableIsReadRowByRow() {
+        let blocks = MarkdownText.blocks("<table>\n<tr><th>Name</th><th>Value</th></tr>\n<tr><td>speed</td><td>42</td></tr>\n</table>")
+        XCTAssertEqual(blocks.count, 1, "\(blocks)")
+        guard case .table(let headers, let rows)? = blocks.first else {
+            XCTFail("expected a table"); return
+        }
+        XCTAssertEqual(headers.map { $0.map(\.text).joined() }, ["Name", "Value"])
+        XCTAssertEqual(rows.map { $0.map { $0.map(\.text).joined() } }, [["speed", "42"]])
+    }
+
+    func testHTMLScriptAndStyleAreDroppedButThePageIsNot() {
+        let blocks = MarkdownText.blocks("<html><head><title>ignored</title><style>body { color: red }</style></head>\n<body><p>Visible text.</p><script>alert('nope')</script></body></html>")
+        XCTAssertEqual(blocks, [.paragraph(text: "Visible text.", spans: [.plain("Visible text.")])])
+    }
+
+    func testInlineHTMLKeepsLineBreaks() {
+        let blocks = MarkdownText.blocks("line one<br>line two<br/>line three")
+        XCTAssertEqual(blocks.count, 1)
+        guard case .paragraph(let text, let spans)? = blocks.first else {
+            XCTFail("expected a paragraph: \(blocks)"); return
+        }
+        XCTAssertEqual(text, "line one\nline two\nline three")
+        XCTAssertEqual(spans.map(\.text).joined(), text)
+    }
+
+    func testInlineHTMLImageBecomesAnImageSpan() {
+        let blocks = MarkdownText.blocks("before <img src=\"x.png\" alt=\"a picture\"> after")
+        guard case .paragraph(let text, let spans)? = blocks.first else {
+            XCTFail("expected a paragraph"); return
+        }
+        XCTAssertEqual(text, "before a picture after")
+        XCTAssertTrue(spans.contains { $0.imageURL == "x.png" && $0.imageAlt == "a picture" }, "image span missing: \(spans)")
+    }
+
+    func testInlineHTMLStylesSurvive() {
+        let blocks = MarkdownText.blocks("plain <b>bold</b> <i>italic</i> <code>mono</code> <a href=\"https://x.dev\">link</a> end")
+        guard case .paragraph(let text, let spans)? = blocks.first else {
+            XCTFail("expected a paragraph"); return
+        }
+        XCTAssertEqual(text, "plain bold italic mono link end")
+        XCTAssertTrue(spans.contains { $0.bold && $0.text == "bold" }, "\(spans)")
+        XCTAssertTrue(spans.contains { $0.italic && $0.text == "italic" }, "\(spans)")
+        XCTAssertTrue(spans.contains { $0.code && $0.text == "mono" }, "\(spans)")
+        XCTAssertTrue(spans.contains { $0.linkURL == "https://x.dev" && $0.text == "link" }, "\(spans)")
+    }
+
+    // MARK: - Quote and list children reach the spans
+
+    func testQuoteWithTwoParagraphsKeepsBoth() {
+        // The quote's TEXT always had every paragraph; the SPANS did not.
+        let blocks = MarkdownText.blocks("> first quoted **bold** line\n>\n> second quoted line")
+        guard case .quote(let text, let spans)? = blocks.first else {
+            XCTFail("expected a quote"); return
+        }
+        XCTAssertEqual(text, "first quoted bold line\nsecond quoted line")
+        XCTAssertEqual(spans.map(\.text).joined(), text, "spans must cover the whole quote: \(spans)")
+        XCTAssertTrue(spans.contains { $0.bold && $0.text == "bold" }, "\(spans)")
+    }
+
+    func testQuoteWithACodeBlockKeepsEverything() {
+        let blocks = MarkdownText.blocks("> before the code\n>\n>     let x = 1\n>\n> after the code")
+        guard case .quote(let text, let spans)? = blocks.first else {
+            XCTFail("expected a quote"); return
+        }
+        XCTAssertEqual(text, "before the code\nlet x = 1\nafter the code")
+        XCTAssertEqual(spans.map(\.text).joined(), text, "\(spans)")
+        XCTAssertTrue(spans.contains { $0.code && $0.text == "let x = 1" }, "code inside the quote lost: \(spans)")
+    }
+
+    func testQuoteWithAListKeepsEveryLine() {
+        let blocks = MarkdownText.blocks("> lead\n>\n> - one\n> - two")
+        guard case .quote(let text, let spans)? = blocks.first else {
+            XCTFail("expected a quote"); return
+        }
+        XCTAssertEqual(text, "lead\n• one\n• two")
+        XCTAssertEqual(spans.map(\.text).joined(), text, "\(spans)")
+    }
+
+    func testMultiParagraphListItemKeepsEveryParagraph() {
+        let blocks = MarkdownText.blocks("- first paragraph\n\n  second paragraph\n\n- next item")
+        guard case .bulletList(let items)? = blocks.first else {
+            XCTFail("expected a list"); return
+        }
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].text, "first paragraph\nsecond paragraph")
+        XCTAssertEqual(items[0].spans.map(\.text).joined(), items[0].text, "spans must cover the whole item: \(items[0].spans)")
+        XCTAssertEqual(items[1].text, "next item")
+    }
+
+    func testListItemWithACodeBlockKeepsTheCode() {
+        let blocks = MarkdownText.blocks("- a step\n\n      let value = 1\n\n- next item")
+        guard case .bulletList(let items)? = blocks.first else {
+            XCTFail("expected a list"); return
+        }
+        XCTAssertEqual(items[0].text, "a step\nlet value = 1")
+        XCTAssertEqual(items[0].spans.map(\.text).joined(), items[0].text, "\(items[0].spans)")
+        XCTAssertTrue(items[0].spans.contains { $0.code && $0.text == "let value = 1" }, "\(items[0].spans)")
+    }
+
+    // MARK: - Links around richer content
+
+    func testLinkAroundAnImageKeepsTheImage() {
+        let blocks = MarkdownText.blocks("see [![pic](img.png)](https://x.dev) now")
+        guard case .paragraph(let text, let spans)? = blocks.first else {
+            XCTFail("expected a paragraph"); return
+        }
+        XCTAssertEqual(text, "see pic now")
+        XCTAssertTrue(spans.contains { $0.imageURL == "img.png" && $0.linkURL == "https://x.dev" }, "\(spans)")
+    }
+
+    func testLinkWithAStyledLabelKeepsEveryStyle() {
+        let blocks = MarkdownText.blocks("[**bold** and *italic*](https://a.dev)")
+        guard case .paragraph(_, let spans)? = blocks.first else {
+            XCTFail("expected a paragraph"); return
+        }
+        XCTAssertTrue(spans.contains { $0.bold && $0.text == "bold" && $0.linkURL == "https://a.dev" }, "\(spans)")
+        XCTAssertTrue(spans.contains { $0.italic && $0.text == "italic" && $0.linkURL == "https://a.dev" }, "\(spans)")
+    }
+
+    // MARK: - Cutting spans
+
+    func testSubspansSliceStyledText() {
+        let spans: [MarkdownText.StyledSpan] = [.plain("Hello "), .init(text: "brave ", bold: true), .init(text: "new world", italic: true)]
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 0, length: 11)), [.plain("Hello "), .init(text: "brave", bold: true)])
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 6, length: 13)),
+                       [.init(text: "brave ", bold: true), .init(text: "new wor", italic: true)])
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 100, length: 5)), [])
+    }
+
+    func testSubspansKeepAnImageWholeInThePieceItStartsIn() {
+        let picture = MarkdownText.StyledSpan(text: "pic", imageAlt: "pic", imageURL: "x.png")
+        let spans: [MarkdownText.StyledSpan] = [.plain("ab"), picture, .plain("cd")]
+        // "ab|pic|cd" in UTF-16: a(0) b(1) p(2) i(3) c(4) c(5) d(6)
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 0, length: 3)), [.plain("ab"), picture])
+        // A range opening INSIDE the picture does not take half of it.
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 3, length: 3)), [.plain("c")])
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 3, length: 4)), [.plain("cd")])
+    }
+
+    func testSubspansNeverCutAnEmojiInHalf() {
+        let spans: [MarkdownText.StyledSpan] = [.plain("👍 great")]
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 0, length: 1)), [])
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 0, length: 3)), [.plain("👍 ")])
+        XCTAssertEqual(MarkdownText.subspans(spans, range: NSRange(location: 2, length: 6)), [.plain(" great")])
     }
 
     // MARK: - Slash menu

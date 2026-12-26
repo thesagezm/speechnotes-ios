@@ -30,8 +30,11 @@ import SpeechLogic
 /// is what restored it) but do not offer "Read from here".
 struct MarkdownProseTextView: UIViewRepresentable {
 
-    /// The prose blocks, in reading order. One group = one text view.
-    let blocks: [MarkdownText.MarkdownBlock]
+    /// The prose pieces, in reading order. One group = one text view. Each
+    /// piece names the edges it shares with its neighbours — the halves of
+    /// a paragraph, heading or list that was cut to fit meet here with a
+    /// line break's worth of room, not a paragraph gap.
+    let pieces: [ProsePlanner.Piece]
     /// The note's SPEECH text — what the engine will read. "Read from here"
     /// maps the selection onto it (see `SelectionOffsetMapper`).
     let speechText: String
@@ -69,9 +72,9 @@ struct MarkdownProseTextView: UIViewRepresentable {
         tv.textContainer.widthTracksTextView = false
         tv.adjustsFontForContentSizeCategory = false
         tv.dataDetectorTypes = []
-        let document = Self.buildDocument(blocks: blocks, style: style, accent: accent)
+        let document = Self.buildDocument(pieces: pieces, style: style, accent: accent)
         context.coordinator.document = document
-        context.coordinator.lastBlocks = blocks
+        context.coordinator.lastPieces = pieces
         context.coordinator.lastStyle = style
         context.coordinator.lastAccent = accent
         context.coordinator.invalidateMeasurement()
@@ -87,12 +90,12 @@ struct MarkdownProseTextView: UIViewRepresentable {
         // Rebuild only when the CONTENT, the metrics or the accent changed —
         // the body re-renders on every theme tick, and rebuilding the
         // attributed string each time is wasted work.
-        if context.coordinator.lastBlocks != blocks
+        if context.coordinator.lastPieces != pieces
             || context.coordinator.lastStyle != style
             || context.coordinator.lastAccent != accent {
-            let document = Self.buildDocument(blocks: blocks, style: style, accent: accent)
+            let document = Self.buildDocument(pieces: pieces, style: style, accent: accent)
             context.coordinator.document = document
-            context.coordinator.lastBlocks = blocks
+            context.coordinator.lastPieces = pieces
             context.coordinator.lastStyle = style
             context.coordinator.lastAccent = accent
             // New content — the cached height belongs to the old text.
@@ -150,7 +153,7 @@ struct MarkdownProseTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MarkdownProseTextView
         var document = ProseDocument.empty
-        var lastBlocks: [MarkdownText.MarkdownBlock] = []
+        var lastPieces: [ProsePlanner.Piece] = []
         var lastStyle: MarkdownProseStyle = MarkdownProseStyle()
         /// The accent the current document was built with — the theme can
         /// change it under the preview, and the links/maths are tinted.
@@ -266,14 +269,14 @@ struct MarkdownProseTextView: UIViewRepresentable {
     }
 
     static func buildDocument(
-        blocks: [MarkdownText.MarkdownBlock],
+        pieces: [ProsePlanner.Piece],
         style: MarkdownProseStyle,
         accent: UIColor
     ) -> ProseDocument {
         let result = NSMutableAttributedString()
         var entries: [(range: NSRange, spoken: String)] = []
-        for block in blocks {
-            for paragraph in paragraphs(for: block, style: style, accent: accent) {
+        for piece in pieces {
+            for paragraph in paragraphs(for: piece, style: style, accent: accent) {
                 let start = result.length
                 // The marker rides the paragraph's own style, so the hanging
                 // indent and the tab stop apply to it too.
@@ -324,19 +327,29 @@ struct MarkdownProseTextView: UIViewRepresentable {
         return ProseDocument(attributed: result, blocks: entries)
     }
 
-    /// The paragraphs of one block. A list contributes one paragraph per
-    /// item; every other block contributes one.
+    /// The paragraphs of one piece. A list contributes one paragraph per
+    /// item; every other piece contributes one.
+    ///
+    /// The piece's joins set the clearances at its edges: a piece that
+    /// continues the one above opens with no space before it, and one that
+    /// continues into the next closes with no paragraph gap after it. The
+    /// paragraph break is still there — it is what keeps each piece its own
+    /// TextKit paragraph, so a selection never straddles two — it just costs
+    /// what a line break costs.
     private static func paragraphs(
-        for block: MarkdownText.MarkdownBlock,
+        for piece: ProsePlanner.Piece,
         style: MarkdownProseStyle,
         accent: UIColor
     ) -> [Paragraph] {
         let bodyFont = UIFont.systemFont(ofSize: style.bodyFontSize)
-        switch block {
+        let continuesUp = piece.joined.contains(.top)
+        let continuesDown = piece.joined.contains(.bottom)
+        switch piece.block {
         case .heading(let level, _, let spans):
             var paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.paragraphSpacingBefore = level <= 2 ? style.headingTopLevel1 : style.headingTopLevel3Plus
-            paragraphStyle.paragraphSpacing = style.headingBottom
+            paragraphStyle.paragraphSpacingBefore = continuesUp ? 0
+                : (level <= 2 ? style.headingTopLevel1 : style.headingTopLevel3Plus)
+            paragraphStyle.paragraphSpacing = continuesDown ? 0 : style.headingBottom
             return [Paragraph(
                 spans: spans,
                 font: headingFont(level: level, style: style),
@@ -344,7 +357,7 @@ struct MarkdownProseTextView: UIViewRepresentable {
             )]
         case .paragraph(_, let spans):
             var paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.paragraphSpacing = style.blockGap
+            paragraphStyle.paragraphSpacing = continuesDown ? 0 : style.blockGap
             paragraphStyle.lineSpacing = style.lineSpacing
             return [Paragraph(spans: spans, font: bodyFont, style: paragraphStyle)]
         case .bulletList(let items):
@@ -352,14 +365,16 @@ struct MarkdownProseTextView: UIViewRepresentable {
                 items: items,
                 markers: MarkdownText.bulletListMarkers(for: items),
                 style: style,
-                accent: accent
+                accent: accent,
+                continuesDown: continuesDown
             )
-        case .orderedList(let items):
+        case .orderedList(let items, let start):
             return listParagraphs(
                 items: items,
-                markers: MarkdownText.orderedListMarkers(for: items),
+                markers: MarkdownText.orderedListMarkers(for: items, start: start),
                 style: style,
-                accent: accent
+                accent: accent,
+                continuesDown: continuesDown
             )
         default:
             return []
@@ -373,7 +388,8 @@ struct MarkdownProseTextView: UIViewRepresentable {
         items: [MarkdownText.ListItem],
         markers: [String],
         style: MarkdownProseStyle,
-        accent: UIColor
+        accent: UIColor,
+        continuesDown: Bool
     ) -> [Paragraph] {
         let bodyFont = UIFont.systemFont(ofSize: style.bodyFontSize)
         // The marker column is decided by the WIDEST marker in this list
@@ -399,8 +415,12 @@ struct MarkdownProseTextView: UIViewRepresentable {
             paragraphStyle.tabStops = [NSTextTab(textAlignment: .left, location: textColumn)]
             paragraphStyle.lineSpacing = style.lineSpacing
             // Between rows the list's own gap; after the LAST row the
-            // block gap the SwiftUI list carries as its bottom padding.
-            paragraphStyle.paragraphSpacing = index == items.count - 1 ? style.blockGap : style.listRowSpacing
+            // block gap the SwiftUI list carries as its bottom padding —
+            // unless the list runs on into the next piece, when the last
+            // row is simply followed by another row.
+            paragraphStyle.paragraphSpacing = index == items.count - 1
+                ? (continuesDown ? style.listRowSpacing : style.blockGap)
+                : style.listRowSpacing
             let prefix: String
             var prefixColor = UIColor.secondaryLabel
             if item.isTask {

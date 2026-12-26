@@ -42,6 +42,10 @@ KEEP_SOURCES=(
   MathCommands
   MarkdownSlashMenu
   MarkdownText
+  MarkdownHTMLFragment
+  HTMLEntities
+  ProsePlanner
+  SentenceChunker
   SelectionOffsetMapper
   PdfPageOffset
   SpeechSanitizer
@@ -53,6 +57,7 @@ KEEP_SOURCES=(
 )
 KEEP_TESTS=(
   MarkdownText
+  ProsePlanner
   SelectionOffsetMapper
   MarkdownSlashMenu
   PaywallHeuristics

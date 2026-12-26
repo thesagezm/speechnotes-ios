@@ -25,6 +25,7 @@ struct MarkdownPreviewView: View {
     @State private var zoomedImage: (url: URL, alt: String)?
     @Environment(\.noteId) private var envNoteId
     @Environment(\.isEInk) private var isEInk
+    @Environment(\.displayScale) private var displayScale
     // The accent comes from the THEME, not from `\.accentColor`: the
     // SwiftUI environment key for the accent is `package`-level in the
     // iOS 26 SDK (not public API), so it cannot be read from the app
@@ -65,7 +66,17 @@ struct MarkdownPreviewView: View {
     /// preview that stayed on the placeholder and an app that lagged all
     /// over; nothing about getting text on screen depends on a background
     /// task landing any more.
+    ///
+    /// The plan has two layers. The BLOCKS are the parse. The ITEMS are the
+    /// grouping — which blocks share a native text view, and where a block
+    /// too tall for one view is cut — and that follows the BUDGET: the
+    /// column's width, the text size, the spacing. So a rotation or a text
+    /// size change re-groups the same parse; it never parses again.
     @State private var plan = RenderPlan()
+    /// The width of the content column, measured by the background probe on
+    /// the content (never by a view that could be pushed wider by a table —
+    /// see `tableView`). Zero until the first layout pass.
+    @State private var columnWidth: CGFloat = 0
     /// Local image target → pre-resolved on-disk URL, built off-main so the
     /// first render never does thumbnail I/O inside the view body.
     @State private var resolvedImages: [String: URL] = [:]
@@ -73,42 +84,27 @@ struct MarkdownPreviewView: View {
     private final class RenderPlan {
         /// The markdown the plan was built from — nil until the first parse.
         var source: String?
-        var items: [RenderedItem] = []
+        var blocks: [MarkdownText.MarkdownBlock] = []
         var imageTargets: [String] = []
+        /// The budget `items` were grouped under — nil until grouped.
+        var budget: ProsePlanner.Budget?
+        var items: [ProsePlanner.Item] = []
     }
-
-    /// What the preview renders, in reading order: a GROUP of prose blocks
-    /// (one native text view) or a single block that keeps its own
-    /// renderer.
-    enum RenderedItem {
-        case prose([MarkdownText.MarkdownBlock])
-        case block(MarkdownText.MarkdownBlock)
-    }
-
-    /// How many characters of prose go into ONE native text view.
-    ///
-    /// This only matters for LONG notes: a note with less prose than this
-    /// is one text view, as it always was. Past it the prose is cut at a
-    /// block boundary (never inside a paragraph), so no single text view
-    /// grows to tens of thousands of points — which is what the biggest
-    /// notes had before this round, in the build whose device report was
-    /// "large notes are slow to scroll and some crash the app under
-    /// LiveContainer". Whether the height itself is the cause has not been
-    /// measured; this bounds it regardless.
-    ///
-    /// The cost, stated plainly: a selection cannot cross a boundary, so a
-    /// drag-selection in a very long note stops after this many characters
-    /// (several screens' worth — past where a reader drags handles).
-    static let maxProseChunkChars = 12_000
 
     /// The items the body draws. A new `markdown` is parsed HERE, once;
-    /// every later evaluation for the same markdown reads the plan.
-    private var items: [RenderedItem] {
+    /// every later evaluation for the same markdown reads the plan, and
+    /// re-groups it only when the budget moved.
+    private var items: [ProsePlanner.Item] {
         if plan.source != markdown {
-            let blocks = MarkdownText.blocks(markdown)
             plan.source = markdown
-            plan.items = Self.makeRenderPlan(blocks)
-            plan.imageTargets = Self.collectImageTargets(from: blocks)
+            plan.blocks = MarkdownText.blocks(markdown)
+            plan.imageTargets = Self.collectImageTargets(from: plan.blocks)
+            plan.budget = nil
+        }
+        let budget = proseBudget
+        if plan.budget != budget {
+            plan.items = ProsePlanner.plan(plan.blocks, budget: budget)
+            plan.budget = budget
         }
         return plan.items
     }
@@ -134,8 +130,8 @@ struct MarkdownPreviewView: View {
                     switch item {
                     case .prose(let group):
                         proseView(group)
-                    case .block(let block):
-                        blockView(block)
+                    case .block(let block, let joined):
+                        blockView(block, joined: joined)
                     }
                 }
             }
@@ -145,6 +141,18 @@ struct MarkdownPreviewView: View {
             // Reading text scale (user-controlled in Appearance settings).
             // Multiply only Text-bearing content — code is monospaced already.
             .font(.system(size: bodyFontSize))
+            // The column the prose is laid out in, for the budget. Measured
+            // by a BACKGROUND child of the full-width frame: a background is
+            // laid out at the size of the view it hangs off and never
+            // influences it, so a wide table cannot feed a wider width back
+            // into the plan (the loop the table probe once closed).
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { columnWidth = proxy.size.width }
+                        .onChange(of: proxy.size.width) { columnWidth = $0 }
+                }
+            }
         }
         // The note should not drift once you open it: vertical bounce is off
         // entirely (user request — "once I open [a note] it's too easy to
@@ -236,6 +244,12 @@ struct MarkdownPreviewView: View {
                 for run in MarkdownText.runs(from: spans) {
                     if case .image(_, let url) = run { out.append(url) }
                 }
+            case .bulletList(let items), .orderedList(let items, _):
+                for item in items {
+                    for run in MarkdownText.runs(from: item.spans) {
+                        if case .image(_, let url) = run { out.append(url) }
+                    }
+                }
             default: break
             }
         }
@@ -244,97 +258,52 @@ struct MarkdownPreviewView: View {
 
     // MARK: - Blocks
 
-    /// The render plan: the blocks grouped into what the body draws.
-    ///
-    /// The grouping is what keeps the view count BOUNDED: a note with two
-    /// hundred paragraphs is two hundred paragraphs in ONE text view, not
-    /// two hundred views. Only a prose group that would outgrow
-    /// `maxProseChunkChars` is cut — at a block boundary — so no text view
-    /// holds a whole huge note (see the constant for what that costs).
-    static func makeRenderPlan(_ blocks: [MarkdownText.MarkdownBlock]) -> [RenderedItem] {
-        var items: [RenderedItem] = []
-        var group: [MarkdownText.MarkdownBlock] = []
-        var groupChars = 0
-        func flush() {
-            if !group.isEmpty {
-                items.append(.prose(group))
-                group = []
-                groupChars = 0
-            }
-        }
-        for block in blocks {
-            if isProse(block) {
-                let length = estimatedLength(of: block)
-                // The chunk closes BEFORE the block that would overflow it,
-                // so a chunk never holds more than the cap (a single
-                // oversized paragraph is its own chunk — it cannot be
-                // split without cutting a sentence in half).
-                if groupChars > 0, groupChars + length > maxProseChunkChars {
-                    flush()
-                }
-                group.append(block)
-                groupChars += length
-            } else {
-                flush()
-                items.append(.block(block))
-            }
-        }
-        flush()
-        return items
-    }
+    // MARK: - The budget
 
-    /// How many characters a block contributes — the measure the chunking
-    /// uses. It counts the SPANS (the text the reader sees), not the
-    /// markdown source.
-    static func estimatedLength(of block: MarkdownText.MarkdownBlock) -> Int {
-        switch block {
-        case .heading(_, _, let spans), .paragraph(_, let spans), .quote(_, let spans):
-            return spans.reduce(0) { $0 + $1.text.count }
-        case .bulletList(let items), .orderedList(let items):
-            return items.reduce(0) { $0 + $1.text.count }
-        case .code(_, let text):
-            return text.count
-        case .image(_, let url):
-            return url.count
-        case .table(let headers, let rows):
-            let headerChars = headers.reduce(0) { $0 + $1.reduce(0) { $0 + $1.text.count } }
-            let rowChars = rows.reduce(0) { $0 + $1.reduce(0) { $0 + $1.reduce(0) { $0 + $1.text.count } } }
-            return headerChars + rowChars
-        case .math(let display, _):
-            return display.count
-        case .divider:
-            return 0
-        }
-    }
-
-    /// Whether a block belongs in the native prose text view.
+    /// What one piece of the preview may cost, in the planner's terms: the
+    /// same numbers the SwiftUI blocks and the native text view draw with,
+    /// so the estimate and the layout agree.
     ///
-    /// The quote keeps its SwiftUI renderer — its vertical rule is drawn
-    /// there, and a text view has no paragraph border. A block carrying an
-    /// INLINE IMAGE does too: the picture is a SwiftUI view, so the whole
-    /// block stays on the SwiftUI path (the prose text view cannot draw a
-    /// picture inline).
-    static func isProse(_ block: MarkdownText.MarkdownBlock) -> Bool {
-        switch block {
-        case .heading(_, _, let spans):
-            return !spans.contains(where: \.isImage)
-        case .paragraph(_, let spans):
-            return !spans.contains(where: \.isImage)
-        case .bulletList(let items), .orderedList(let items):
-            return !items.contains { item in
-                item.spans.contains(where: \.isImage)
-            }
-        default:
-            return false
+    /// The height ceiling is the GPU's, not a round number: a view taller
+    /// than 8,192 px stops rendering below that line, which is the device
+    /// report "most notes are getting truncated" / "the bottom half did not
+    /// render". 85% of it, before the planner's own safety factor — so a
+    /// piece lands well under the limit on a 3× screen, and the round 2,800
+    /// is the ceiling on a 2× one.
+    private var proseBudget: ProsePlanner.Budget {
+        var budget = ProsePlanner.Budget()
+        budget.maxPoints = min(budget.maxPoints, 8_192 / max(1, displayScale) * 0.85)
+        // Inside the 16pt gutters. Until the probe reports, the planner's
+        // own column (an iPhone's) is the estimate — a narrow one, so the
+        // first pass can only under-fill a piece, never over-fill it.
+        if columnWidth > 0 {
+            budget.width = max(200, columnWidth - 32)
         }
+        budget.bodyFontSize = bodyFontSize
+        budget.lineSpacing = lineSpacing
+        budget.blockGap = blockGap
+        budget.listRowSpacing = listRowSpacing
+        // Both heading tiers, averaged.
+        budget.headingTop = (ReaderSpacing.headingTopLevel1 + ReaderSpacing.headingTopLevel3Plus) / 2 * theme.readerBlockSpacing
+        budget.headingBottom = headingBottom
+        let scale = theme.previewTextScale
+        budget.headingFontSizes = [
+            UIFont.preferredFont(forTextStyle: .largeTitle).pointSize,
+            UIFont.preferredFont(forTextStyle: .title1).pointSize,
+            UIFont.preferredFont(forTextStyle: .title2).pointSize,
+            UIFont.preferredFont(forTextStyle: .headline).pointSize,
+            UIFont.preferredFont(forTextStyle: .subheadline).pointSize,
+        ].map { $0 * scale }
+        budget.codeFontSize = UIFont.preferredFont(forTextStyle: .footnote).pointSize
+        return budget
     }
 
     /// The prose group, drawn by the native text view — the surface that
     /// carries Copy AND "Read from here" in one menu.
     @ViewBuilder
-    private func proseView(_ group: [MarkdownText.MarkdownBlock]) -> some View {
+    private func proseView(_ group: [ProsePlanner.Piece]) -> some View {
         MarkdownProseTextView(
-            blocks: group,
+            pieces: group,
             speechText: speechText,
             style: proseStyle,
             accent: UIColor(theme.accentColor),
@@ -358,16 +327,22 @@ struct MarkdownPreviewView: View {
         )
     }
 
+    /// A block with its own renderer. `joined` names the edges that
+    /// continue into the neighbouring piece — a code block, a quote or a
+    /// table cut in two draws without a seam there: no gap, no border, and
+    /// the corners that meet are square.
     @ViewBuilder
-    private func blockView(_ block: MarkdownText.MarkdownBlock) -> some View {
+    private func blockView(_ block: MarkdownText.MarkdownBlock, joined: Set<ProsePlanner.Join> = []) -> some View {
+        let openTop = joined.contains(.top)
+        let openBottom = joined.contains(.bottom)
         switch block {
         case .heading(let level, _, let spans):
             styledSpans(spans)
                 .textSelection(.enabled)
                 .font(headingFont(level))
-                .padding(.top, level <= 2 ? ReaderSpacing.headingTopLevel1 * theme.readerBlockSpacing
-                                         : ReaderSpacing.headingTopLevel3Plus * theme.readerBlockSpacing)
-                .padding(.bottom, headingBottom)
+                .padding(.top, openTop ? 0 : (level <= 2 ? ReaderSpacing.headingTopLevel1 * theme.readerBlockSpacing
+                                                         : ReaderSpacing.headingTopLevel3Plus * theme.readerBlockSpacing))
+                .padding(.bottom, openBottom ? 0 : headingBottom)
         case .paragraph(_, let spans):
             // Runs come from the block's OWN spans. The old path re-parsed
             // the paragraph's plain text, where the image marker is already
@@ -376,33 +351,39 @@ struct MarkdownPreviewView: View {
             runsView(MarkdownText.runs(from: spans))
                 .textSelection(.enabled)
                 .lineSpacing(lineSpacing)
-                .padding(.bottom, blockGap)
+                // A paragraph that was cut meets its next piece with a line
+                // break's worth of room, not the paragraph gap.
+                .padding(.bottom, openBottom ? lineSpacing : blockGap)
         case .bulletList(let items):
-            listRows(items, markers: MarkdownText.bulletListMarkers(for: items))
-        case .orderedList(let items):
-            listRows(items, markers: MarkdownText.orderedListMarkers(for: items))
+            listRows(items, markers: MarkdownText.bulletListMarkers(for: items), openBottom: openBottom)
+        case .orderedList(let items, let start):
+            // `start` is the number the piece opens on — the source's own,
+            // or the continuation when a long list was cut.
+            listRows(items, markers: MarkdownText.orderedListMarkers(for: items, start: start), openBottom: openBottom)
         case .quote(_, let spans):
             HStack(alignment: .top, spacing: 10) {
                 // E-Ink: the quote rule goes solid ink and square — a crisp
                 // printed-style margin note instead of a soft gray pill.
-                if isEInk {
-                    Rectangle()
-                        .fill(EInk.ink)
-                        .frame(width: 3)
-                        .padding(.top, 2)
-                } else {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.secondary.opacity(0.4))
-                        .frame(width: 3)
-                        .padding(.top, 2)
+                // A piece that continues the one above drops the rule's
+                // clearance, so the two rules meet in a single line.
+                Group {
+                    if isEInk {
+                        Rectangle()
+                            .fill(EInk.ink)
+                    } else {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.secondary.opacity(0.4))
+                    }
                 }
+                .frame(width: 3)
+                .padding(.top, openTop ? 0 : 2)
                 styledSpans(spans)
                     .textSelection(.enabled)
                     .foregroundStyle(.secondary)
                     .lineSpacing(quoteLineSpacing)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.bottom, blockGap)
+            .padding(.bottom, openBottom ? 0 : blockGap)
         case .code(let language, let text):
             VStack(alignment: .leading, spacing: 4) {
                 if let language {
@@ -417,28 +398,31 @@ struct MarkdownPreviewView: View {
                         .textSelection(.enabled)
                 }
             }
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.top, openTop ? 0 : 10)
+            .padding(.bottom, openBottom ? 0 : 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                // E-Ink: square code block with an ink hairline — no soft
-                // gray rounding.
+                codeBlockShape(openTop: openTop, openBottom: openBottom)
+                    .fill(Color.secondary.opacity(0.15))
+            }
+            // E-Ink: square code block with an ink hairline — no soft
+            // gray rounding. The hairline stops at an open edge.
+            .overlay {
                 if isEInk {
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.15))
-                        .overlay(Rectangle().strokeBorder(EInk.ink, lineWidth: EInk.hairline))
-                } else {
-                    RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.15))
+                    EdgeStrips(edges: frameEdges(openTop: openTop, openBottom: openBottom),
+                               color: EInk.ink, width: EInk.hairline)
                 }
             }
-            .padding(.bottom, blockGap)
+            .padding(.bottom, openBottom ? 0 : blockGap)
         case .divider:
             Divider().padding(.vertical, 10)
         case .image(let alt, let url):
             imageView(url: url, alt: alt)
                 .padding(.bottom, blockGap)
         case .table(let headers, let rows):
-            tableView(headers: headers, rows: rows)
-                .padding(.bottom, blockGap)
+            tableView(headers: headers, rows: rows, openTop: openTop, openBottom: openBottom)
+                .padding(.bottom, openBottom ? 0 : blockGap)
         case .math(let display, _):
             // A standalone formula gets its own centred line, set a little
             // larger than the prose around it. Centred is the convention
@@ -454,6 +438,29 @@ struct MarkdownPreviewView: View {
         }
     }
 
+    /// A block's own box: round corners everywhere, except at an edge that
+    /// butts against the neighbouring piece of the same block.
+    private func codeBlockShape(openTop: Bool, openBottom: Bool) -> AnyShape {
+        if isEInk {
+            return AnyShape(Rectangle())
+        }
+        return AnyShape(UnevenRoundedRectangle(
+            topLeadingRadius: openTop ? 0 : 8,
+            bottomLeadingRadius: openBottom ? 0 : 8,
+            bottomTrailingRadius: openBottom ? 0 : 8,
+            topTrailingRadius: openTop ? 0 : 8
+        ))
+    }
+
+    /// The E-Ink hairline of a cut block: full on the sides, absent on an
+    /// open edge — so two pieces of one code block share one outline.
+    private func frameEdges(openTop: Bool, openBottom: Bool) -> Edge.Set {
+        var edges: Edge.Set = [.leading, .trailing]
+        if !openTop { edges.insert(.top) }
+        if !openBottom { edges.insert(.bottom) }
+        return edges
+    }
+
     /// Lists render with nesting indentation and task checkboxes; completed
     /// tasks read with a strikethrough.
     ///
@@ -462,7 +469,8 @@ struct MarkdownPreviewView: View {
     /// how a list is numbered (each nesting level counts on its own).
     private func listRows(
         _ items: [MarkdownText.ListItem],
-        markers: [String]
+        markers: [String],
+        openBottom: Bool = false
     ) -> some View {
         VStack(alignment: .leading, spacing: listRowSpacing) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
@@ -475,7 +483,7 @@ struct MarkdownPreviewView: View {
                         Text(index < markers.count ? markers[index] : "•")
                             .foregroundStyle(.secondary)
                     }
-                    styledSpans(item.spans.isEmpty ? [.plain(item.text)] : item.spans)
+                    listItemBody(item)
                         .textSelection(.enabled)
                         .strikethrough(item.isDone)
                         .foregroundStyle(item.isDone ? .secondary : .primary)
@@ -483,7 +491,21 @@ struct MarkdownPreviewView: View {
                 .padding(.leading, CGFloat(item.level) * 16)
             }
         }
-        .padding(.bottom, blockGap)
+        // A list that was cut meets its next piece with a row's gap, not
+        // the block gap.
+        .padding(.bottom, openBottom ? listRowSpacing : blockGap)
+    }
+
+    /// A list item's content: one composed text — and where the item
+    /// carries an inline picture, the picture below it, as a paragraph does.
+    @ViewBuilder
+    private func listItemBody(_ item: MarkdownText.ListItem) -> some View {
+        let spans = item.spans.isEmpty ? [.plain(item.text)] : item.spans
+        if spans.contains(where: \.isImage) {
+            runsView(MarkdownText.runs(from: spans))
+        } else {
+            styledSpans(spans)
+        }
     }
 
     /// Tables. The old `Grid` gave every column the width of its WIDEST cell,
@@ -512,12 +534,19 @@ struct MarkdownPreviewView: View {
     /// and the pan ScrollView is UNCONDITIONAL so even a mis-sized table
     /// pans inside its own bounds instead of pushing the document.
     @ViewBuilder
-    private func tableView(headers: [[MarkdownText.StyledSpan]], rows: [[[MarkdownText.StyledSpan]]]) -> some View {
+    private func tableView(
+        headers: [[MarkdownText.StyledSpan]],
+        rows: [[[MarkdownText.StyledSpan]]],
+        openTop: Bool,
+        openBottom: Bool
+    ) -> some View {
         let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
         grid(
             headers: headers,
             rows: rows,
-            columnCount: columnCount
+            columnCount: columnCount,
+            openTop: openTop,
+            openBottom: openBottom
         )
         // Background-only measure of the space the PAN SCROLL VIEW was
         // offered (never of the table's laid-out content — that is the
@@ -550,7 +579,9 @@ struct MarkdownPreviewView: View {
     private func grid(
         headers: [[MarkdownText.StyledSpan]],
         rows: [[[MarkdownText.StyledSpan]]],
-        columnCount: Int
+        columnCount: Int,
+        openTop: Bool,
+        openBottom: Bool
     ) -> some View {
         // Widths come from the measured container width; fall back to the
         // screen-based estimate for the very first layout pass (measuredWidth
@@ -572,7 +603,9 @@ struct MarkdownPreviewView: View {
             headerFill: Self.headerFill,
             stripeFill: Self.stripeFill,
             horizontalPadding: layout.horizontalPadding,
-            rowSpacing: tableRowSpacing
+            rowSpacing: tableRowSpacing,
+            openTop: openTop,
+            openBottom: openBottom
         )
         // UNCONDITIONAL pan. The conditional wrapper meant a table whose
         // column math ran against a stale/corrupt width overflowed the
@@ -596,7 +629,9 @@ struct MarkdownPreviewView: View {
         headerFill: Color,
         stripeFill: Color,
         horizontalPadding: CGFloat,
-        rowSpacing: CGFloat
+        rowSpacing: CGFloat,
+        openTop: Bool,
+        openBottom: Bool
     ) -> some View {
         VStack(spacing: 0) {
             // Header. One fill + one rule under it, so the eye reads a
@@ -627,15 +662,33 @@ struct MarkdownPreviewView: View {
                 )
             }
         }
+        // The frame follows the joins: a table cut between its rows meets
+        // its next piece with square corners, so the two read as one table
+        // with its header repeated — not as two tables stacked.
         .background {
             if isEInk {
-                Rectangle().strokeBorder(EInk.ink, lineWidth: EInk.hairline)
+                EdgeStrips(edges: frameEdges(openTop: openTop, openBottom: openBottom), color: EInk.ink, width: EInk.hairline)
             } else {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(ruleColor, lineWidth: 0.5)
+                UnevenRoundedRectangle(
+                    topLeadingRadius: openTop ? 0 : 6,
+                    bottomLeadingRadius: openBottom ? 0 : 6,
+                    bottomTrailingRadius: openBottom ? 0 : 6,
+                    topTrailingRadius: openTop ? 0 : 6
+                )
+                .strokeBorder(ruleColor, lineWidth: 0.5)
             }
         }
-        .clipShape(isEInk ? AnyShape(Rectangle()) : AnyShape(RoundedRectangle(cornerRadius: 6)))
+        .clipShape(tableClipShape(openTop: openTop, openBottom: openBottom))
+    }
+
+    private func tableClipShape(openTop: Bool, openBottom: Bool) -> AnyShape {
+        if isEInk { return AnyShape(Rectangle()) }
+        return AnyShape(UnevenRoundedRectangle(
+            topLeadingRadius: openTop ? 0 : 6,
+            bottomLeadingRadius: openBottom ? 0 : 6,
+            bottomTrailingRadius: openBottom ? 0 : 6,
+            topTrailingRadius: openTop ? 0 : 6
+        ))
     }
 
     /// One grid row: cells separated by hairline columns. Cells top-align —
@@ -1087,5 +1140,31 @@ extension Text {
     /// the same digit cell instead of jittering. A no-op for prose.
     func monospacedDigit(_ enabled: Bool) -> Text {
         enabled ? monospacedDigit() : self
+    }
+}
+
+/// Straight hairlines along the given edges of a block — the frame of a
+/// block that was cut, where the edge shared with the neighbouring piece
+/// must stay open.
+private struct EdgeStrips: View {
+    let edges: Edge.Set
+    let color: Color
+    let width: CGFloat
+
+    var body: some View {
+        ZStack {
+            if edges.contains(.top) {
+                VStack(spacing: 0) { color.frame(height: width); Spacer() }
+            }
+            if edges.contains(.bottom) {
+                VStack(spacing: 0) { Spacer(); color.frame(height: width) }
+            }
+            if edges.contains(.leading) {
+                HStack(spacing: 0) { color.frame(width: width); Spacer() }
+            }
+            if edges.contains(.trailing) {
+                HStack(spacing: 0) { Spacer(); color.frame(width: width) }
+            }
+        }
     }
 }
