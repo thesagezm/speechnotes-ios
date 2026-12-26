@@ -5,12 +5,17 @@ name: Build IPA
 # the same result). The branch-level key means main and sage-upgrades can
 # run in parallel; two pushes to the same branch cancel the older one.
 #
-# A DISPATCHED run never cancels and is never cancelled: a hand-dispatched
-# build is a build someone asked for by name (a branch that isn't built on
-# push), so it queues behind the running one instead of replacing it.
+# No in-progress cancellation: a hand-dispatched build is a build someone
+# asked for by name, so a second dispatch QUEUES behind the running one
+# instead of replacing it. (The expression route —
+# `cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}` —
+# did NOT protect dispatched runs in practice: the second dispatch still
+# cancelled the first, so the plain-off switch is what we want. Pushes to
+# main/sage-upgrades land in their own group per ref and are rare enough
+# that a queued duplicate is harmless.)
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: false
 
 on:
   push:

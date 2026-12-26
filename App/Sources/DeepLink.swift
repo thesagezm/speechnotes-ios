@@ -16,6 +16,9 @@ import Foundation
 /// has owned it since v1.6, and every registered handler receives every
 /// URL — so this router ignores anything it does not name, and the
 /// import paths keep their single owner.
+/// MainActor: everything it touches (the player, notifications) lives on
+/// the main actor, and `.onOpenURL` runs there.
+@MainActor
 enum DeepLink {
     static func handle(_ url: URL, player: SpeechPlayer) {
         guard url.scheme?.lowercased() == "speechnotes" else { return }
