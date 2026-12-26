@@ -316,6 +316,12 @@ struct NotesListView: View {
         .onReceive(NotificationCenter.default.publisher(for: .miniPlayerJumpToNote)) { _ in
             jumpToPlayingNote()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .widgetNewNote)) { _ in
+            // The New note widget: the same path the toolbar's plus button
+            // runs — a note in the current notebook scope, opened.
+            let note = notes.createNote(notebookId: scopeNotebookId)
+            path.append(note.id)
+        }
     }
 
     // MARK: - List

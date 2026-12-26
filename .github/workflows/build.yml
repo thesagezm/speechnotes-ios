@@ -666,6 +666,31 @@ jobs:
         if: success()
         run: ./Scripts/package-ipa.sh build/SpeechnotesIOS.xcarchive
 
+      - name: Verify the widget extension ships
+        if: success()
+        run: |
+          set -euo pipefail
+          appex="$(find dist/Payload -type d -name '*.appex' | head -n 1)"
+          if [ -z "$appex" ]; then
+            echo "::error::no .appex in the IPA — the widget extension is not embedded"
+            exit 1
+          fi
+          point="$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$appex/Info.plist")"
+          test "$point" = "com.apple.widgetkit-extension" || {
+            echo "::error::unexpected extension point: $point"
+            exit 1
+          }
+          app_plist="$(find dist/Payload -maxdepth 2 -name 'Info.plist' -path '*.app/*' | head -n 1)"
+          for key in CFBundleShortVersionString CFBundleVersion; do
+            app_v="$(/usr/libexec/PlistBuddy -c "Print :$key" "$app_plist")"
+            appex_v="$(/usr/libexec/PlistBuddy -c "Print :$key" "$appex/Info.plist")"
+            test "$app_v" = "$appex_v" || {
+              echo "::error::version mismatch ($key): app=$app_v appex=$appex_v"
+              exit 1
+            }
+          done
+          echo "widget appex OK: $(basename "$appex")"
+
       - name: Upload dSYM artifact
         if: success()
         uses: actions/upload-artifact@v4

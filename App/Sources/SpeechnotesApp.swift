@@ -316,6 +316,13 @@ struct SpeechnotesApp: App {
                     // pushes Storage).
                     selectedTab = .settings
                 }
+                // The widget deep links (speechnotes://resume | new |
+                // player?cmd=…). Import URLs keep their owner in
+                // NotesListView — both handlers receive every URL, and this
+                // one ignores everything DeepLink does not name.
+                .onOpenURL { url in
+                    DeepLink.handle(url, player: player)
+                }
                 // Saves are coalesced in NotesStore; the second the app
                 // could be suspended is the one moment a pending write must
                 // not be lost.

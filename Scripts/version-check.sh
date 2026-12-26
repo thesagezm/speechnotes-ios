@@ -30,4 +30,19 @@ if [[ "$BUILD" != "$BUILD_PLIST" ]]; then
     echo "ERROR: CURRENT_PROJECT_VERSION ($BUILD) != CFBundleVersion ($BUILD_PLIST)"
     exit 1
 fi
+
+# Every target's pair must match the app's: a widget extension whose
+# bundle versions disagree with its app's is refused by iOS — the widget
+# shows "unavailable" instead of installing.
+for key in MARKETING_VERSION CURRENT_PROJECT_VERSION; do
+    if [ "$key" = MARKETING_VERSION ]; then expected="$MARKETING"; else expected="$BUILD"; fi
+    while IFS= read -r v; do
+        if [ "$v" != "$expected" ]; then
+            echo "ERROR: $key '$v' != '$expected' — every target must carry the app's pair"
+            exit 1
+        fi
+    done <<EOF2
+$(grep -E "^[[:space:]]+$key:" "$YML" | sed -E 's/.*:[[:space:]]*"([^"]*)".*/\1/')
+EOF2
+done
 echo "version-check: $MARKETING / $BUILD OK"

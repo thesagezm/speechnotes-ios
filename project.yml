@@ -59,6 +59,15 @@ targets:
       # no entitlement, so SideStore's free-account provisioning is enough.
       - target: ShareExtension
         embed: false
+      # The Home-Screen widgets. EMBEDDED: SideStore signs the whole
+      # bundle tree in one pass (an installed extension, unlike the share
+      # extension's build-only copy for LiveContainer), so the appex ships
+      # in PlugIns/ and the CI verify step asserts it. No App Group and no
+      # shared data — free-account provisioning strips entitlements — the
+      # widgets act through speechnotes:// deep links (App/Sources/
+      # DeepLink.swift).
+      - target: SpeechnotesWidgets
+        embed: true
     info:
       path: App/Resources/Info.plist
       properties:
@@ -226,6 +235,32 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.speechnotes.ios.Share
         TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: YES
+  SpeechnotesWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widgets/Sources
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Speechnotes
+        # Literal versions in the GENERATED plist, matching the app's pair
+        # exactly: iOS refuses to load a widget extension whose bundle
+        # versions disagree with its app's (the widget shows
+        # "unavailable"). version-check.sh keeps every target's pair
+        # in lockstep.
+        CFBundleShortVersionString: "1.8.3"
+        CFBundleVersion: "49"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.speechnotes.ios.widgets
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: "1.8.3"
+        CURRENT_PROJECT_VERSION: "49"
+
 schemes:
   SpeechnotesIOS:
     build:
@@ -236,6 +271,8 @@ schemes:
         # false, so the Archive action stays single-product (the app) and
         # the packaged IPA carries no PlugIns/ (LiveContainer constraint).
         ShareExtension:
+          build: true
+        SpeechnotesWidgets:
           build: true
     run:
       config: Debug

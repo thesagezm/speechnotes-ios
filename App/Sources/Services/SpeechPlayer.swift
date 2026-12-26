@@ -490,15 +490,20 @@ final class SpeechPlayer: ObservableObject {
                 NowPlayingCenter.shared.clear()
             }
         }
+        resumeMostRecentBookmark()
+    }
+
+    /// Replay the most recent bookmark (half an hour back) — the widget's
+    /// Resume, and the tail of a foreground reconcile. A no-op while
+    /// playback is live, mid-audition, or a book chain is armed: the
+    /// chain's advance Task survives a suspension and continues on resume,
+    /// and during the between-chapters gap `state` is .idle with the chain
+    /// armed — auto-resuming would hijack the chain into replaying an
+    /// older chapter.
+    func resumeMostRecentBookmark(within seconds: TimeInterval = 30 * 60) {
         guard state == .idle, auditioningVoice == nil else { return }
-        // A book chain (BookPlaybackController's auto-advance) owns its own
-        // recovery: its advance Task survives a suspension and continues on
-        // resume, and during the between-chapters gap `state` is .idle with
-        // the chain armed — auto-resuming here would hijack the chain into
-        // replaying an older chapter. Only reconcile when no chain claims
-        // the player.
         guard onNaturalFinish == nil else { return }
-        guard let (key, mark) = bookmarkStore.mostRecentBookmark(within: 30 * 60) else { return }
+        guard let (key, mark) = bookmarkStore.mostRecentBookmark(within: seconds) else { return }
         if let noteId = mark.noteId, let note = notesProvider?(noteId) {
             Log.shared.info("SpeechPlayer: resuming bookmarked note after suspension")
             // Speak the same derived text every other path speaks. The stored
@@ -526,6 +531,54 @@ final class SpeechPlayer: ObservableObject {
     /// Set by SpeechnotesApp so a foreground reconcile can hand a book
     /// bookmark to BookPlaybackController with the BooksStore in scope.
     var bookResumeHandler: ((String, Int) -> Void)?
+
+    // MARK: - Widget transport (speechnotes://player)
+
+    /// The Quick Controls widget's transport commands — the semantics the
+    /// lock-screen remote already uses, without a remote command object.
+    /// `toggle` when idle resumes the most recent bookmark instead of
+    /// nothing: a widget has no context to say WHICH item it wants, and the
+    /// bookmark is the best answer the app has.
+    func widgetTransport(_ command: String) {
+        switch command {
+        case "toggle":
+            if state == .idle { resumeMostRecentBookmark() } else { togglePlay("") }
+        case "stop":
+            stop()
+        case "back":
+            // Book: the controller's chapter chain owns the skip. Note:
+            // sentence step. Same split the remote handler makes.
+            if nowPlayingBookId != nil { onChapterSkip?(-1) } else { stepSpeechSentence(-1) }
+        case "forward":
+            if nowPlayingBookId != nil { onChapterSkip?(1) } else { stepSpeechSentence(1) }
+        default:
+            break
+        }
+    }
+
+    /// Sentence rewind/forward for the note being spoken — the same math
+    /// PlayerControlsBar's step buttons run: the anchor is the sounding
+    /// sentence's start, so mashing steps one sentence per press. The
+    /// respeak goes through playFrom, which snaps, primes the bookmark and
+    /// keeps the read-along in sync.
+    private func stepSpeechSentence(_ delta: Int) {
+        guard delta == -1 || delta == 1 else { return }
+        guard let range = readAlongRange,
+              let full = activeSpeechText, !full.isEmpty else { return }
+        let pieces = SentenceChunker.sentencePieces(in: full)
+        guard !pieces.isEmpty else { return }
+        let index: Int?
+        if delta == 1 {
+            // First piece that STARTS after the current piece's start.
+            index = pieces.firstIndex { $0.offset > range.lowerBound }
+        } else {
+            index = pieces.lastIndex { $0.offset < range.lowerBound }
+        }
+        guard let index else { return }
+        // The live item keeps its identity through the respeak.
+        let note = nowPlayingNoteId.flatMap { notesProvider?($0) }
+        playFrom(full, at: pieces[index].offset, note: note)
+    }
 
     /// Stop + speak the full text from the start, clearing any bookmark.
     func restartFromBeginning(_ text: String, note: Note?) {
