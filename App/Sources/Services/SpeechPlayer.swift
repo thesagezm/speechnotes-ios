@@ -532,6 +532,14 @@ final class SpeechPlayer: ObservableObject {
     /// bookmark to BookPlaybackController with the BooksStore in scope.
     var bookResumeHandler: ((String, Int) -> Void)?
 
+    private func recordWidgetRecents(note: Note?, book: BookPlaybackRef?) {
+        if let book {
+            WidgetRecents.record(kind: "book", id: book.id, title: book.title, chapterIndex: book.chapterIndex)
+        } else if let note {
+            WidgetRecents.record(kind: "note", id: note.id.uuidString, title: note.title)
+        }
+    }
+
     // MARK: - Widget transport (speechnotes://player)
 
     /// The Quick Controls widget's transport commands — the semantics the
@@ -621,6 +629,7 @@ final class SpeechPlayer: ObservableObject {
         nowPlayingTitle = note?.title ?? book?.title
         nowPlayingNoteId = note?.id
         nowPlayingBookId = book?.id
+        recordWidgetRecents(note: note, book: book)
 
         guard offset > 0 else {
             clearBookmark()
@@ -1635,6 +1644,7 @@ final class SpeechPlayer: ObservableObject {
             nowPlayingTitle = note?.title ?? book?.title
             nowPlayingNoteId = note?.id
             nowPlayingBookId = book?.id
+            recordWidgetRecents(note: note, book: book)
             resumeBaseFraction = 0
             lastRawProgress = 0
             // The resume plan MUST be read before priming: primeBookmark

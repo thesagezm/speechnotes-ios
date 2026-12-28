@@ -133,6 +133,14 @@ struct MarkdownProseTextView: UIViewRepresentable {
         // otherwise clip the layout and the last line would be missing from
         // the measurement.
         container.size = CGSize(width: width, height: 100_000)
+        // TextKit 2 lays out asynchronously: reading usedRect before the
+        // layout pass completes returns a PARTIAL rect, SwiftUI clips the
+        // view to it, and the piece renders blank — the device report
+        // "some text is missing in portrait" (portrait creates the most
+        // pieces in one frame, so it lost the race the most). ensureLayout
+        // makes the pass synchronous; after a rotation the cache is
+        // re-measured at the new width anyway.
+        uiView.layoutManager.ensureLayout(for: container)
         let used = uiView.layoutManager.usedRect(for: container)
         // One point of slack: the layout manager's used rect and the view's
         // own line breaking can disagree by a fraction of a point, and a

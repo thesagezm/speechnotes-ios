@@ -322,6 +322,12 @@ struct NotesListView: View {
             let note = notes.createNote(notebookId: scopeNotebookId)
             path.append(note.id)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .widgetOpenNote)) { notification in
+            // A recents row: push that note — only if it still exists.
+            guard let id = notification.object as? UUID,
+                  notes.notes.contains(where: { $0.id == id }) else { return }
+            path.append(id)
+        }
     }
 
     // MARK: - List

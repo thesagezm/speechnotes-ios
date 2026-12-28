@@ -10,6 +10,7 @@ import Foundation
 ///   speechnotes://resume                       — replay the most recent bookmark
 ///   speechnotes://new                          — a new note on the Notes tab
 ///   speechnotes://player?cmd=toggle|back|forward|stop
+///   speechnotes://open?book=<uuid> | ?note=<uuid>  — a recents row
 ///
 /// Import traffic (file URLs, https pages, `speechnotes://import?url=…`
 /// and `?text=…`) is NOT handled here: NotesListView's own `.onOpenURL`
@@ -37,6 +38,15 @@ enum DeepLink {
             }
         case "new":
             NotificationCenter.default.post(name: .widgetNewNote, object: nil)
+        case "open":
+            // A recents row: open THAT item. Books ride the same jump the
+            // mini-player uses; notes get their own push.
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if let book = query.first(where: { $0.name == "book" })?.value {
+                NotificationCenter.default.post(name: .miniPlayerJumpToBook, object: book)
+            } else if let note = query.first(where: { $0.name == "note" })?.value.flatMap(UUID.init(uuidString:)) {
+                NotificationCenter.default.post(name: .widgetOpenNote, object: note)
+            }
         case "player":
             if let cmd = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "cmd" })?.value {
@@ -58,4 +68,6 @@ enum DeepLink {
 extension Notification.Name {
     /// The New note widget tapped: NotesListView creates and opens a note.
     static let widgetNewNote = Notification.Name("Widget.newNote")
+    /// A recents row tapped: NotesListView pushes that note.
+    static let widgetOpenNote = Notification.Name("Widget.openNote")
 }

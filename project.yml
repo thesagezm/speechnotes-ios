@@ -186,6 +186,14 @@ targets:
             CFBundleURLRole: Viewer
         UIBackgroundModes:
           - audio
+    entitlements:
+      path: App/SpeechnotesIOS.entitlements
+      properties:
+        # The only channel the WIDGETS can read app data through. SideStore
+        # signing keeps App Groups (AltStore's widget runs on one); if a
+        # profile ever strips it, the widgets fall back to static content.
+        com.apple.security.application-groups:
+          - group.com.speechnotes.ios
     settings:
       base:
         PRODUCT_NAME: Speechnotes
@@ -253,6 +261,11 @@ targets:
         CFBundleVersion: "49"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widgets/Widgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.speechnotes.ios
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.speechnotes.ios.widgets
