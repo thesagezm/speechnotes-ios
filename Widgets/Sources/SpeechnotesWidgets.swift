@@ -19,11 +19,58 @@ struct SpeechnotesWidgetsBundle: WidgetBundle {
     }
 }
 
-// MARK: - Shared plumbing
+// MARK: - The brand surface
 
 /// The app's own accent (the compiled asset), pinned here because the
 /// widget target ships no asset catalog.
 private let accent = Color(red: 0.102, green: 0.737, blue: 0.612)
+
+/// The tiles share one identity: a deep teal wash (the accent, darkened
+/// and cooled) with the action floating on frosted glass and a quiet
+/// waveform running along the bottom — the app reads as "audio" before
+/// its label is read.
+private let tileGradient = LinearGradient(
+    colors: [
+        Color(red: 0.016, green: 0.196, blue: 0.196),
+        Color(red: 0.043, green: 0.310, blue: 0.278),
+        accent.opacity(0.88),
+    ],
+    startPoint: .topLeading,
+    endPoint: .bottomTrailing
+)
+
+/// A few thin bars, the heights of a spoken phrase — decoration that
+/// names the app's business without a word.
+private struct Waveform: View {
+    var bright: Double = 0.55
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach([10.0, 18.0, 26.0, 14.0, 22.0, 8.0], id: \.self) { height in
+                Capsule()
+                    .fill(Color.white.opacity(bright))
+                    .frame(width: 3, height: height)
+            }
+        }
+    }
+}
+
+/// The frosted disc the primary action sits in.
+private struct GlassDisc<Content: View>: View {
+    var diameter: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        content
+            .font(.system(size: diameter * 0.44, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(Color.white.opacity(0.18)))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+    }
+}
+
+// MARK: - Shared plumbing
 
 private struct Entry: TimelineEntry {
     let date: Date
@@ -51,79 +98,7 @@ private func deepLink(_ host: String, cmd: String? = nil) -> URL {
     return components.url!
 }
 
-/// The standard widget chrome, the way WidgetKit wants it since iOS 17:
-/// clear over the system's own container, so tinted and StandBy home
-/// screens restyle the tile themselves. Accessories render over the lock
-/// screen's chrome, so they stay clear too.
-private extension View {
-    func widgetChrome() -> some View {
-        containerBackground(for: .widget) { Color.clear }
-    }
-}
-
-/// A big, obviously-tappable action: symbol over a one-word label.
-private struct ActionTile: View {
-    let symbol: String
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 40, weight: .medium))
-                .foregroundStyle(accent)
-                .frame(height: 44)
-            VStack(spacing: 2) {
-                Text(title)
-                    .font(.headline)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-    }
-}
-
-/// The Resume look per family: the tile reads "keep going", the lock
-/// screen reads a play control.
-private struct ResumeEntryView: View {
-    @Environment(\.widgetFamily) private var family
-
-    var body: some View {
-        Group {
-            switch family {
-            case .accessoryCircular:
-                Image(systemName: "play.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(accent)
-            case .accessoryRectangular:
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(accent)
-                        Text("Resume")
-                            .font(.headline)
-                    }
-                    Text("Pick up where you left off")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            default:
-                ActionTile(symbol: "play.circle.fill", title: "Resume",
-                           subtitle: "Continue listening")
-            }
-        }
-        // One whole-tile target — a small widget and the lock-screen
-        // accessories carry exactly one.
-        .widgetURL(deepLink("resume"))
-        .widgetChrome()
-    }
-}
+// MARK: - Resume
 
 struct ResumeWidget: Widget {
     var body: some WidgetConfiguration {
@@ -136,27 +111,63 @@ struct ResumeWidget: Widget {
     }
 }
 
-// MARK: - New note
-
-private struct NewNoteEntryView: View {
+private struct ResumeEntryView: View {
     @Environment(\.widgetFamily) private var family
 
     var body: some View {
         Group {
             switch family {
             case .accessoryCircular:
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 26))
+                Image(systemName: "play.fill")
+                    .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(accent)
+                    .widgetBackground()
+            case .accessoryRectangular:
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(accent)
+                        Text("Resume")
+                            .font(.headline)
+                    }
+                    Text("Pick up where you left off")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .widgetBackground()
             default:
-                ActionTile(symbol: "square.and.pencil", title: "New note",
-                           subtitle: "Capture a thought")
+                VStack(alignment: .leading, spacing: 0) {
+                    Spacer()
+                    GlassDisc(diameter: 64) {
+                        Image(systemName: "play.fill")
+                    }
+                    Spacer()
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Resume")
+                            .font(.system(size: 16, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Text("Continue listening")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 8)
+                    Waveform(bright: 0.4)
+                }
+                .padding(14)
+                .widgetBackground(tileGradient)
             }
         }
-        .widgetURL(deepLink("new"))
-        .widgetChrome()
+        // One whole-tile target — a small widget and the lock-screen
+        // accessories carry exactly one.
+        .widgetURL(deepLink("resume"))
     }
 }
+
+// MARK: - New note
 
 struct NewNoteWidget: Widget {
     var body: some WidgetConfiguration {
@@ -166,6 +177,44 @@ struct NewNoteWidget: Widget {
         .configurationDisplayName("New note")
         .description("Start a new note, straight from the Home Screen.")
         .supportedFamilies([.systemSmall, .accessoryCircular])
+    }
+}
+
+private struct NewNoteEntryView: View {
+    @Environment(\.widgetFamily) private var family
+
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryCircular:
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .widgetBackground()
+            default:
+                VStack(alignment: .leading, spacing: 0) {
+                    Spacer()
+                    GlassDisc(diameter: 64) {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    Spacer()
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("New note")
+                            .font(.system(size: 16, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Text("Capture a thought")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 8)
+                    Waveform(bright: 0.4)
+                }
+                .padding(14)
+                .widgetBackground(tileGradient)
+            }
+        }
+        .widgetURL(deepLink("new"))
     }
 }
 
@@ -186,47 +235,72 @@ struct QuickControlsWidget: Widget {
 
 private struct QuickControlsEntryView: View {
     var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(accent)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Waveform(bright: 0.75)
+                Spacer(minLength: 0)
                 Text("Playback")
-                    .font(.headline)
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
                 Text("Speechnotes")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.72))
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
             // Four Links, four targets — a medium widget may carry more
             // than one.
-            ControlButton(symbol: "backward.end.fill", cmd: "back")
-            ControlButton(symbol: "playpause.fill", cmd: "toggle", prominent: true)
-            ControlButton(symbol: "forward.end.fill", cmd: "forward")
-            ControlButton(symbol: "stop.fill", cmd: "stop")
+            ControlDisc(symbol: "backward.end.fill", cmd: "back",
+                        accessibility: "Previous")
+            ControlDisc(symbol: "playpause.fill", cmd: "toggle",
+                        accessibility: "Play or pause", prominent: true)
+            ControlDisc(symbol: "forward.end.fill", cmd: "forward",
+                        accessibility: "Next")
+            ControlDisc(symbol: "stop.fill", cmd: "stop",
+                        accessibility: "Stop")
         }
-        .padding(.horizontal, 4)
-        .widgetChrome()
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .widgetBackground(tileGradient)
     }
 }
 
-private struct ControlButton: View {
+/// A transport button: frosted on the tile, or inverted — a white disc
+/// with the teal glyph — for the primary play/pause.
+private struct ControlDisc: View {
     let symbol: String
     let cmd: String
+    let accessibility: String
     var prominent = false
 
     var body: some View {
         Link(destination: deepLink("player", cmd: cmd)) {
             Image(systemName: symbol)
-                .font(.system(size: prominent ? 24 : 20, weight: .semibold))
-                .foregroundStyle(prominent ? Color.white : accent)
-                .frame(width: prominent ? 54 : 46, height: prominent ? 54 : 46)
+                .font(.system(size: prominent ? 22 : 17, weight: .bold))
+                .foregroundStyle(prominent ? AnyShapeStyle(accent) : AnyShapeStyle(Color.white))
+                .frame(width: prominent ? 56 : 46, height: prominent ? 56 : 46)
                 .background {
-                    Circle().fill(prominent ? accent : accent.opacity(0.14))
+                    if prominent {
+                        Circle().fill(Color.white)
+                    } else {
+                        Circle().fill(Color.white.opacity(0.16))
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.2), lineWidth: 1))
+                    }
                 }
         }
-        .accessibilityLabel(cmd == "back" ? "Previous"
-            : cmd == "forward" ? "Next"
-            : cmd == "stop" ? "Stop" : "Play or pause")
+        .accessibilityLabel(accessibility)
+    }
+}
+
+// MARK: - Backgrounds
+
+private extension View {
+    /// The system widget container with the given fill; accessories render
+    /// over the lock screen's chrome, so they stay clear there.
+    func widgetBackground<S: ShapeStyle>(_ style: S) -> some View {
+        containerBackground(for: .widget) { style }
+    }
+
+    func widgetBackground() -> some View {
+        containerBackground(for: .widget) { Color.clear }
     }
 }
