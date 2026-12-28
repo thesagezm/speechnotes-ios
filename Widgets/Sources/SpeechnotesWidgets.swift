@@ -134,11 +134,13 @@ private struct GlassDisc<Content: View>: View {
 
 private extension View {
     func widgetBackground<S: ShapeStyle>(_ style: S) -> some View {
-        containerBackground(for: .widget) { style }
+        // The style-first `containerBackground(_:for:)` overload — the
+        // ViewBuilder one only takes Views (the CI archive caught that).
+        containerBackground(style, for: .widget)
     }
 
     func widgetBackground() -> some View {
-        containerBackground(for: .widget) { Color.clear }
+        containerBackground(Color.clear, for: .widget)
     }
 }
 
